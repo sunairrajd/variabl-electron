@@ -4,6 +4,7 @@ import { Loader2, Smartphone } from 'lucide-react'
 import PlayerOverlayScreen from './PlayerOverlayScreen'
 import { SyncService } from '@/services/SyncService'
 import RendererContainer from '@/components/renderers/RendererContainer'
+import SlideUnavailableFallback from '@/components/renderers/SlideUnavailableFallback'
 import { db, doc, updateDoc, onSnapshot } from '@/lib/firebase'
 import { useAuthStore } from '@/stores/useAuthStore'
 import { GradientWaveText } from '@/components/ui/gradient-wave-text'
@@ -15,7 +16,14 @@ const isWebsiteTab = (tab: PlaylistTab | null) => {
     tab.faviconURL?.includes('youtube.com') ||
     tab.url?.includes('youtube.com') ||
     tab.url?.includes('youtu.be');
-  return !['youtube', 'image', 'message', 'announcement', 'gsheet'].includes(tab.type) && !isYoutube;
+  const isPublicPowerBI =
+    tab.powerbi?.authType === 'public' ||
+    ((tab.type === 'powerbi' || Boolean(tab.powerbi)) &&
+      !tab.powerbi?.contentId &&
+      (tab.powerbi?.embedUrl || tab.url || '').toLowerCase().includes('powerbi.') &&
+      (tab.powerbi?.embedUrl || tab.url || '').toLowerCase().includes('/view'));
+  const isMp4Video = tab.type === 'video' || (!isYoutube && /\.mp4(\?|$|#)/i.test(tab.url || ''))
+  return !['youtube', 'image', 'pdf', 'video', 'message', 'announcement', 'gsheet', 'weather'].includes(tab.type) && !isYoutube && !isPublicPowerBI && !tab.pdf && !isMp4Video;
 }
 
 const applyWebviewSettings = (wv: any, tab: PlaylistTab) => {
@@ -137,6 +145,32 @@ export default function PlayerScreen() {
     updateNowPlaying(selectedPlaylist.id)
   }, [displayId, selectedPlaylist?.id, userId])
 
+  // Proactively cache PDF & MP4 video assets to local disk on playlist start so rotations never re-download
+  useEffect(() => {
+    if (!selectedPlaylist?.tabs?.length || !window.electronAPI?.invoke) return
+    const pdfUrls = Array.from(
+      new Set(
+        selectedPlaylist.tabs
+          .filter((t) => (t.type === 'pdf' || Boolean(t.pdf)) && t.url?.trim())
+          .map((t) => t.url.trim())
+      )
+    )
+    pdfUrls.forEach((pdfUrl) => {
+      window.electronAPI.invoke('fetch-cached-pdf', pdfUrl).catch(() => {})
+    })
+
+    const videoUrls = Array.from(
+      new Set(
+        selectedPlaylist.tabs
+          .filter((t) => (t.type === 'video' || /\.mp4(\?|$|#)/i.test(t.url || '')) && t.url?.trim())
+          .map((t) => t.url.trim())
+      )
+    )
+    videoUrls.forEach((videoUrl) => {
+      window.electronAPI.invoke('cache-media-video', videoUrl).catch(() => {})
+    })
+  }, [selectedPlaylist?.id, selectedPlaylist?.tabs])
+
   const pendingPlaylistUpdateRef = useRef<Playlist | null>(null)
 
   const isInitialSnapshotRef = useRef(true)
@@ -190,7 +224,24 @@ export default function PlayerScreen() {
   const [currentIndex, setCurrentIndex] = useState(0)
   const [incomingIndex, setIncomingIndex] = useState<number | null>(null)
   const [loadedIndices, setLoadedIndices] = useState<Set<number>>(new Set())
+  const [failedWebIndices, setFailedWebIndices] = useState<Set<number>>(new Set())
   const [isPaused, setIsPaused] = useState(false)
+
+  // Automatically retry any failed website <webview> slides every 30s
+  useEffect(() => {
+    if (failedWebIndices.size === 0) return
+    const timer = setTimeout(() => {
+      failedWebIndices.forEach((idx) => {
+        const wv = webviewRefs.current.get(idx)
+        try {
+          if (wv) wv.reload()
+        } catch {
+          // ignore reload errors on unmounted webview
+        }
+      })
+    }, 30_000)
+    return () => clearTimeout(timer)
+  }, [failedWebIndices])
 
   const transitionDuration = selectedPlaylist?.transition?.duration ?? 1000
 
@@ -670,6 +721,13 @@ export default function PlayerScreen() {
     const currentTab = selectedPlaylist.tabs[currentIndex]
     if (!currentTab) return
 
+    if (currentTab.infiniteDuration || currentTab.interval === -1) {
+      // Continuous live stream (∞ / interval === -1): play indefinitely without auto-rotating
+      if (timerRef.current) clearTimeout(timerRef.current)
+      if (preloadTimerRef.current) clearTimeout(preloadTimerRef.current)
+      return
+    }
+
     const isFixed = selectedPlaylist.rotationType === 'fixed'
 
     const isYouTube = currentTab.type === 'youtube' || currentTab.faviconURL?.includes('youtube.com')
@@ -749,7 +807,7 @@ export default function PlayerScreen() {
 
   const determineCanScroll = (tab: PlaylistTab | null | undefined): boolean => {
     if (!tab) return true;
-    const isUnscrollableType = ['youtube', 'image', 'announcement', 'message'].includes(tab.type);
+    const isUnscrollableType = ['youtube', 'image', 'announcement', 'message', 'weather', 'powerbi'].includes(tab.type);
     const isYouTubeUrl = tab.url?.includes('youtube.com') || tab.faviconURL?.includes('youtube.com');
     return !isUnscrollableType && !isYouTubeUrl;
   }
@@ -763,6 +821,7 @@ export default function PlayerScreen() {
   const canZoom = determineCanZoom(currentTabToRender);
 
   const totalDurationSeconds = selectedPlaylist?.tabs?.reduce((acc, tab) => {
+    if (tab.infiniteDuration || tab.interval === -1) return acc
     const isYouTube = tab.type === 'youtube' || tab.faviconURL?.includes('youtube.com')
     const isFixed = selectedPlaylist?.rotationType === 'fixed'
     const interval = isYouTube
@@ -837,21 +896,49 @@ export default function PlayerScreen() {
                 style={getTransitionStyle(index)}
               >
                 {isWebsite ? (
-                  <webview
-                    ref={(el) => { 
-                      if (el) {
-                        webviewRefs.current.set(index, el)
-                        if (index === currentIndex) applyWebviewSettings(el, tab)
-                        
-                        el.addEventListener('did-finish-load', () => {
-                           if (index === currentIndex) applyWebviewSettings(el, tab)
-                        })
-                      }
-                    }}
-                    allowpopups={"true" as any}
-                    src={safeUrl}
-                    className="absolute inset-0 h-full w-full bg-white"
-                  />
+                  <>
+                    <webview
+                      ref={(el) => { 
+                        if (el) {
+                          webviewRefs.current.set(index, el)
+                          if (index === currentIndex) applyWebviewSettings(el, tab)
+                          if (!(el as any)._variablListenersBound) {
+                            (el as any)._variablListenersBound = true
+                            el.addEventListener('did-finish-load', () => {
+                              setFailedWebIndices((prev) => {
+                                if (!prev.has(index)) return prev
+                                const next = new Set(prev)
+                                next.delete(index)
+                                return next
+                              })
+                              if (index === currentIndex) applyWebviewSettings(el, tab)
+                            })
+                            el.addEventListener('did-fail-load', (ev: any) => {
+                              // Ignore ERR_ABORTED (-3) and sub-frame errors
+                              if (ev?.errorCode === -3 || ev?.isMainFrame === false) return
+                              setFailedWebIndices((prev) => {
+                                if (prev.has(index)) return prev
+                                const next = new Set(prev)
+                                next.add(index)
+                                return next
+                              })
+                            })
+                          }
+                        }
+                      }}
+                      allowpopups={"true" as any}
+                      src={safeUrl}
+                      className="absolute inset-0 h-full w-full bg-white"
+                    />
+                    {failedWebIndices.has(index) && (
+                      <div className="absolute inset-0 z-20">
+                        <SlideUnavailableFallback
+                          slideTitle={tab.title || 'Web Page'}
+                          fixHint="Check the URL in your playlist, make sure the site is reachable, and verify your internet connection."
+                        />
+                      </div>
+                    )}
+                  </>
                 ) : (
                   <RendererContainer
                     tab={tab}

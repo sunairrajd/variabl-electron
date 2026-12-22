@@ -1,8 +1,24 @@
-import { app, BrowserWindow, shell, session } from 'electron'
+import { app, BrowserWindow, shell, session, protocol } from 'electron'
 import { join, resolve } from 'path'
+import { createReadStream } from 'fs'
+import { stat } from 'fs/promises'
+import { Readable } from 'stream'
 import { is } from '@electron-toolkit/utils'
 import { registerIpcHandlers } from './ipc'
 import { autoUpdater } from 'electron-updater'
+
+// Register custom local media protocol for zero-RAM-copy Range-streamed cached MP4 playback
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'variabl-media',
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      stream: true
+    }
+  }
+])
 
 // Allow autoplay without user gesture — required for digital signage / kiosk mode.
 // Must be set before app.whenReady().
@@ -119,6 +135,70 @@ app.on('open-url', (event, url) => {
 })
 
 app.whenReady().then(async () => {
+  // Stream locally cached MP4/PDF files from userData/media-cache with full HTTP Range support
+  protocol.handle('variabl-media', async (request) => {
+    try {
+      const parsed = new URL(request.url)
+      const fileName = parsed.pathname.replace(/^\/+/, '')
+      if (!/^[a-f0-9]{64}\.(mp4|pdf)$/.test(fileName)) {
+        return new Response('Forbidden', { status: 403 })
+      }
+      const cacheDir = join(app.getPath('userData'), 'media-cache')
+      const fullPath = join(cacheDir, fileName)
+      const fileStat = await stat(fullPath).catch(() => null)
+      if (!fileStat || !fileStat.isFile()) {
+        return new Response('Not Found', { status: 404 })
+      }
+
+      const fileSize = fileStat.size
+      const contentType = fileName.endsWith('.mp4') ? 'video/mp4' : 'application/pdf'
+      const rangeHeader = request.headers.get('range')
+
+      if (rangeHeader) {
+        const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim())
+        if (!match) {
+          return new Response('Invalid Range', { status: 416 })
+        }
+        const start = match[1] ? parseInt(match[1], 10) : 0
+        const end = match[2] ? Math.min(parseInt(match[2], 10), fileSize - 1) : fileSize - 1
+        if (isNaN(start) || isNaN(end) || start > end || start >= fileSize) {
+          return new Response('Range Not Satisfiable', {
+            status: 416,
+            headers: { 'Content-Range': `bytes */${fileSize}` }
+          })
+        }
+        const chunkSize = end - start + 1
+        const nodeStream = createReadStream(fullPath, { start, end })
+        const webStream = Readable.toWeb(nodeStream) as unknown as ReadableStream
+        return new Response(webStream, {
+          status: 206,
+          headers: {
+            'Content-Type': contentType,
+            'Content-Length': String(chunkSize),
+            'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+            'Accept-Ranges': 'bytes',
+            'Cache-Control': 'private, max-age=86400'
+          }
+        })
+      }
+
+      const nodeStream = createReadStream(fullPath)
+      const webStream = Readable.toWeb(nodeStream) as unknown as ReadableStream
+      return new Response(webStream, {
+        status: 200,
+        headers: {
+          'Content-Type': contentType,
+          'Content-Length': String(fileSize),
+          'Accept-Ranges': 'bytes',
+          'Cache-Control': 'private, max-age=86400'
+        }
+      })
+    } catch (err) {
+      console.error('[MediaProtocol] Failed serving cached file:', err)
+      return new Response('Internal Server Error', { status: 500 })
+    }
+  })
+
   if (process.argv.includes('--reset') || process.env.RESET_DATA === 'true') {
     console.log('[Main] Factory Reset requested. Wiping all app data...')
     await session.defaultSession.clearStorageData()

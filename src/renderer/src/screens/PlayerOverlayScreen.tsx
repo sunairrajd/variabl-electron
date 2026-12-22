@@ -7,9 +7,13 @@ import { PlaylistTab } from '@/stores/useAppStore'
 import browserIcon from '@/assets/apps/browser.svg'
 import grafanaIcon from '@/assets/apps/grafana.svg'
 import imageIcon from '@/assets/apps/image.svg'
+import pdfIcon from '@/assets/apps/pdf.svg'
+import videoIcon from '@/assets/apps/video.svg'
 import lookerIcon from '@/assets/apps/looker.svg'
 import messageIcon from '@/assets/apps/message.svg'
+import powerbiIcon from '@/assets/apps/powerbi.svg'
 import sheetsIcon from '@/assets/apps/sheets.svg'
+import weatherIcon from '@/assets/apps/weather.svg'
 import youtubeIcon from '@/assets/apps/youtube.svg'
 
 const getTabIcon = (tab: PlaylistTab) => {
@@ -24,8 +28,20 @@ const getTabIcon = (tab: PlaylistTab) => {
   if (type === 'image') {
     return imageIcon
   }
+  if (type === 'pdf' || Boolean(tab.pdf)) {
+    return pdfIcon
+  }
+  if (type === 'video' || /\.mp4(\?|$|#)/i.test(url)) {
+    return videoIcon
+  }
   if (type === 'message' || type === 'announcement') {
     return messageIcon
+  }
+  if (type === 'weather') {
+    return weatherIcon
+  }
+  if (type === 'powerbi' || url.includes('powerbi.com')) {
+    return powerbiIcon
   }
   if (type === 'gsheet' || url.includes('docs.google.com/spreadsheets')) {
     return sheetsIcon
@@ -52,8 +68,20 @@ const getTabBgColor = (tab: PlaylistTab) => {
   if (type === 'image') {
     return '#EEF7FF'
   }
+  if (type === 'pdf' || Boolean(tab.pdf)) {
+    return '#FEF2F2'
+  }
+  if (type === 'video' || /\.mp4(\?|$|#)/i.test(url)) {
+    return '#F5F3FF'
+  }
   if (type === 'message' || type === 'announcement') {
     return '#EEFFFF'
+  }
+  if (type === 'weather') {
+    return '#EFF6FF'
+  }
+  if (type === 'powerbi' || url.includes('powerbi.com')) {
+    return '#FFFBEA'
   }
   if (type === 'gsheet' || url.includes('docs.google.com/spreadsheets')) {
     return '#EEFFF4'

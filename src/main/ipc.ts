@@ -3,6 +3,178 @@ import type { MonitorInfo } from '../shared/ipc'
 import { stopPlayer, startSecondaryPlayers, stopSecondaryPlayers, markMonitorReady } from './player'
 
 import os from 'os'
+import path from 'path'
+import fs from 'fs/promises'
+import crypto from 'crypto'
+
+const PDF_CACHE_MAX_BYTES = 300 * 1024 * 1024 // 300 MB bounded LRU disk cache (PDFs + MP4 videos)
+const PDF_SINGLE_MAX_BYTES = 60 * 1024 * 1024 // 60 MB per file safety cap
+const inFlightPdfDownloads = new Map<string, Promise<Buffer>>()
+const inFlightVideoDownloads = new Map<string, Promise<string>>()
+
+async function getPdfCacheDir(): Promise<string> {
+  const dir = path.join(app.getPath('userData'), 'media-cache')
+  await fs.mkdir(dir, { recursive: true })
+  return dir
+}
+
+async function evictPdfCacheLru(dir: string, protectedPath?: string): Promise<void> {
+  try {
+    const names = await fs.readdir(dir)
+    const entries: Array<{ fullPath: string; size: number; mtimeMs: number }> = []
+    let totalBytes = 0
+    for (const name of names) {
+      if (name.endsWith('.tmp')) continue
+      const fullPath = path.join(dir, name)
+      const stat = await fs.stat(fullPath).catch(() => null)
+      if (!stat || !stat.isFile()) continue
+      totalBytes += stat.size
+      entries.push({ fullPath, size: stat.size, mtimeMs: stat.mtimeMs })
+    }
+    if (totalBytes <= PDF_CACHE_MAX_BYTES) return
+    entries.sort((a, b) => a.mtimeMs - b.mtimeMs)
+    for (const entry of entries) {
+      if (totalBytes <= PDF_CACHE_MAX_BYTES) break
+      if (protectedPath && entry.fullPath === protectedPath) continue
+      await fs.unlink(entry.fullPath).catch(() => {})
+      totalBytes -= entry.size
+    }
+  } catch {
+    // Non-fatal LRU eviction failure
+  }
+}
+
+async function fetchAndCachePdf(rawUrl: string): Promise<{ data: Uint8Array; cached: boolean }> {
+  const trimmed = (rawUrl || '').trim()
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    throw new Error('Invalid PDF URL')
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Unsupported PDF URL protocol')
+  }
+
+  const cacheDir = await getPdfCacheDir()
+  const hash = crypto.createHash('sha256').update(trimmed).digest('hex')
+  const cachePath = path.join(cacheDir, `${hash}.pdf`)
+
+  // 1. Serve immediately from local disk cache if already present
+  try {
+    const stat = await fs.stat(cachePath)
+    if (stat.isFile() && stat.size > 0) {
+      const existing = await fs.readFile(cachePath)
+      const now = new Date()
+      fs.utimes(cachePath, now, now).catch(() => {})
+      return { data: new Uint8Array(existing), cached: true }
+    }
+  } catch {
+    // Cache miss -> download once
+  }
+
+  // 2. Single-flight coalescing so multiple windows/tabs never download the same PDF concurrently
+  let downloadPromise = inFlightPdfDownloads.get(trimmed)
+  if (!downloadPromise) {
+    downloadPromise = (async () => {
+      const response = await fetch(trimmed)
+      if (!response.ok) {
+        throw new Error(`Failed to fetch PDF (${response.status})`)
+      }
+      const lenHeader = response.headers.get('content-length')
+      if (lenHeader && Number(lenHeader) > PDF_SINGLE_MAX_BYTES) {
+        throw new Error('PDF exceeds maximum cache size')
+      }
+      const arrayBuf = await response.arrayBuffer()
+      if (arrayBuf.byteLength === 0 || arrayBuf.byteLength > PDF_SINGLE_MAX_BYTES) {
+        throw new Error('PDF file is empty or exceeds maximum cache size')
+      }
+      const buf = Buffer.from(arrayBuf)
+      const tmpPath = `${cachePath}.${Date.now()}.tmp`
+      try {
+        await fs.writeFile(tmpPath, buf)
+        await fs.rename(tmpPath, cachePath)
+        await evictPdfCacheLru(cacheDir, cachePath)
+      } catch (err) {
+        await fs.unlink(tmpPath).catch(() => {})
+        console.warn('[PdfCache] Failed writing disk cache:', err)
+      }
+      return buf
+    })().finally(() => {
+      inFlightPdfDownloads.delete(trimmed)
+    })
+    inFlightPdfDownloads.set(trimmed, downloadPromise)
+  }
+
+  const buf = await downloadPromise
+  return { data: new Uint8Array(buf), cached: false }
+}
+
+async function cacheMediaVideo(rawUrl: string): Promise<{ url: string; cached: boolean }> {
+  const trimmed = (rawUrl || '').trim()
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    throw new Error('Invalid video URL')
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Unsupported video URL protocol')
+  }
+
+  const cacheDir = await getPdfCacheDir()
+  const hash = crypto.createHash('sha256').update(trimmed).digest('hex')
+  const fileName = `${hash}.mp4`
+  const cachePath = path.join(cacheDir, fileName)
+  const localMediaUrl = `variabl-media://local/${fileName}`
+
+  // 1. Instant hit from local disk cache
+  try {
+    const stat = await fs.stat(cachePath)
+    if (stat.isFile() && stat.size > 0) {
+      const now = new Date()
+      fs.utimes(cachePath, now, now).catch(() => {})
+      return { url: localMediaUrl, cached: true }
+    }
+  } catch {
+    // Cache miss -> download once
+  }
+
+  // 2. Single-flight deduplication across windows / tabs
+  let downloadPromise = inFlightVideoDownloads.get(trimmed)
+  if (!downloadPromise) {
+    downloadPromise = (async () => {
+      const response = await fetch(trimmed)
+      if (!response.ok) {
+        throw new Error(`Failed to fetch MP4 video (${response.status})`)
+      }
+      const lenHeader = response.headers.get('content-length')
+      if (lenHeader && Number(lenHeader) > PDF_SINGLE_MAX_BYTES) {
+        throw new Error('Video exceeds maximum local cache size (60 MB)')
+      }
+      const arrayBuf = await response.arrayBuffer()
+      if (arrayBuf.byteLength === 0 || arrayBuf.byteLength > PDF_SINGLE_MAX_BYTES) {
+        throw new Error('Video is empty or exceeds maximum local cache size')
+      }
+      const tmpPath = `${cachePath}.${Date.now()}.tmp`
+      try {
+        await fs.writeFile(tmpPath, Buffer.from(arrayBuf))
+        await fs.rename(tmpPath, cachePath)
+        await evictPdfCacheLru(cacheDir, cachePath)
+      } catch (err) {
+        await fs.unlink(tmpPath).catch(() => {})
+        throw err
+      }
+      return localMediaUrl
+    })().finally(() => {
+      inFlightVideoDownloads.delete(trimmed)
+    })
+    inFlightVideoDownloads.set(trimmed, downloadPromise)
+  }
+
+  const resolvedUrl = await downloadPromise
+  return { url: resolvedUrl, cached: false }
+}
 
 function getMonitors(): MonitorInfo[] {
   const primaryId = screen.getPrimaryDisplay().id
@@ -190,5 +362,13 @@ export function registerIpcHandlers(getPendingAuthUrl?: () => string | null): vo
       throw new Error(`Failed to track rotation: ${response.status} ${response.statusText} - ${text}`)
     }
     return response.json()
+  })
+
+  ipcMain.handle('fetch-cached-pdf', async (_, url: string) => {
+    return fetchAndCachePdf(url)
+  })
+
+  ipcMain.handle('cache-media-video', async (_, url: string) => {
+    return cacheMediaVideo(url)
   })
 }

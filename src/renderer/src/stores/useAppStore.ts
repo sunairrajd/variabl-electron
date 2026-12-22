@@ -5,6 +5,7 @@ export type AppView = 'player' | 'onboarding' | 'inactive'
 
 export interface PlaylistTab {
   interval: number;
+  infiniteDuration?: boolean;
   title: string;
   type: string;
   url: string;
@@ -21,6 +22,45 @@ export interface PlaylistTab {
   fontColor?: string;
   scale?: string;
   message?: string;
+  emoji?: string;
+  showTitle?: boolean;
+  eyebrow?: string;
+  fontSize?: 'auto' | 'sm' | 'md' | 'lg' | 'xl';
+  fontFamily?: 'sans' | 'serif' | 'mono';
+  fontWeight?: 'normal' | 'medium' | 'bold';
+  textAlign?: 'left' | 'center' | 'right';
+  verticalAlign?: 'top' | 'center' | 'bottom';
+  layout?: 'clean' | 'card';
+  backgroundType?: 'solid' | 'gradient';
+  backgroundColorEnd?: string;
+  accentColor?: string;
+  weather?: {
+    location: string;
+    unit: 'c' | 'f';
+    layout: 'temperature' | 'sentence';
+    forecast: 'none' | 'hourly' | 'daily';
+    language: string;
+    font: 'geist' | 'poppins' | 'inter' | 'serif' | 'mono';
+    textColor: string;
+    showAqi: boolean;
+  };
+  powerbi?: {
+    authType?: 'delegated' | 'service_principal' | 'public';
+    integrationId?: string;
+    contentType?: 'report' | 'dashboard';
+    contentId?: string;
+    workspaceId?: string;
+    workspaceName?: string;
+    embedUrl?: string | null;
+    webUrl?: string | null;
+  };
+  pdf?: {
+    fileName?: string;
+    pageNumber?: number;
+    totalPages?: number;
+    fit?: 'fit' | 'fill';
+    backgroundColor?: string;
+  };
 }
 
 export interface Playlist {
