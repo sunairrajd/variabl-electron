@@ -64,6 +64,75 @@ export interface IpcInvokeContract {
   'minimize-window': { args: []; result: void }
   'fetch-cached-pdf': { args: [url: string]; result: { data: Uint8Array; cached: boolean } }
   'cache-media-video': { args: [url: string]; result: { url: string; cached: boolean } }
+  'get-powerbi-host-url': { args: []; result: string }
+  'fetch-powerbi-embed': {
+    args: [
+      token: string,
+      payload: {
+        playlistId: string
+        workspaceId: string
+        contentId: string
+        contentType: 'report' | 'dashboard'
+        authType?: string
+        forceRefresh?: boolean
+      }
+    ]
+    result: { ok: boolean; status: number; data?: any; errorBody?: any }
+  }
+  'fetch-google-sheet': {
+    args: [
+      token: string,
+      payload: {
+        playlistId: string
+        spreadsheetId: string
+        sheetName?: string
+        range?: string
+        refreshInterval?: number
+        forceRefresh?: boolean
+      }
+    ]
+    result: { ok: boolean; status: number; data?: any; errorBody?: any }
+  }
+  'fetch-m365-excel': {
+    args: [
+      token: string,
+      payload: {
+        playlistId: string
+        itemId: string
+        sheetName?: string
+        range?: string
+        refreshInterval?: number
+        forceRefresh?: boolean
+      }
+    ]
+    result: { ok: boolean; status: number; data?: any; errorBody?: any }
+  }
+  'fetch-m365-calendar': {
+    args: [
+      token: string,
+      payload: {
+        playlistId: string
+        calendarId: string
+        daysAhead?: number
+        timeZone?: string
+        refreshInterval?: number
+        forceRefresh?: boolean
+      }
+    ]
+    result: { ok: boolean; status: number; data?: any; errorBody?: any }
+  }
+  'fetch-bbc-rss': {
+    args: [feedId: string | undefined, explicitUrl: string | undefined]
+    result: {
+      articles: Array<{
+        title: string
+        description: string
+        link: string
+        publishedAtMs: number | null
+        imageUrl: string | null
+      }>
+    }
+  }
 }
 
 export type InvokeChannel = keyof IpcInvokeContract
@@ -103,7 +172,13 @@ export const INVOKE_CHANNELS = [
   'track-rotation',
   'minimize-window',
   'fetch-cached-pdf',
-  'cache-media-video'
+  'cache-media-video',
+  'get-powerbi-host-url',
+  'fetch-powerbi-embed',
+  'fetch-google-sheet',
+  'fetch-m365-excel',
+  'fetch-m365-calendar',
+  'fetch-bbc-rss'
 ] as const satisfies readonly InvokeChannel[]
 
 /** Fire-and-forget renderer→main channels — populated in later tasks. */

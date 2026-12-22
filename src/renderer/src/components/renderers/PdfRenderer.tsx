@@ -1,11 +1,22 @@
 import { PlaylistTab } from '@/stores/useAppStore'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Loader2 } from 'lucide-react'
 import * as pdfjsLib from 'pdfjs-dist'
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
+import * as pdfjsWorker from 'pdfjs-dist/build/pdf.worker.min.mjs'
+import pdfWorkerRaw from 'pdfjs-dist/build/pdf.worker.min.mjs?raw'
 import SlideUnavailableFallback from './SlideUnavailableFallback'
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl
+// Production Electron loads the renderer over `file://`, where Chromium blocks
+// `new Worker('file:///...pdf.worker.min.mjs')` with a SecurityError.
+// Setting BOTH a Blob URL worker AND `globalThis.pdfjsWorker` (pdf.js's built-in
+// main-thread fallback) ensures PDFs render reliably in dev AND packaged builds.
+;(globalThis as unknown as { pdfjsWorker?: unknown }).pdfjsWorker = pdfjsWorker
+try {
+  const workerBlob = new Blob([pdfWorkerRaw], { type: 'text/javascript' })
+  pdfjsLib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(workerBlob)
+} catch {
+  // globalThis.pdfjsWorker fallback handles rendering automatically
+}
 
 interface Props {
   tab: PlaylistTab
@@ -40,6 +51,13 @@ export default function PdfRenderer({ tab, onReady, onFail }: Props) {
   const [error, setError] = useState<string | null>(null)
   const [retryTick, setRetryTick] = useState(0)
 
+  const onReadyRef = useRef(onReady)
+  const onFailRef = useRef(onFail)
+  useEffect(() => {
+    onReadyRef.current = onReady
+    onFailRef.current = onFail
+  }, [onReady, onFail])
+
   useEffect(() => {
     if (!error || pageDataUrl) return
     const timer = setTimeout(() => setRetryTick((t) => t + 1), 30_000)
@@ -52,7 +70,7 @@ export default function PdfRenderer({ tab, onReady, onFail }: Props) {
     const renderPage = async () => {
       if (!url) {
         setError('No PDF URL configured for this slide.')
-        onFail()
+        onFailRef.current()
         return
       }
 
@@ -60,7 +78,7 @@ export default function PdfRenderer({ tab, onReady, onFail }: Props) {
       if (cachedImg) {
         setPageDataUrl(cachedImg)
         setError(null)
-        onReady()
+        onReadyRef.current()
         return
       }
 
@@ -72,7 +90,10 @@ export default function PdfRenderer({ tab, onReady, onFail }: Props) {
         const bytes = await loadPdfBytes(url)
         if (cancelled) return
 
-        loadingTask = pdfjsLib.getDocument({ data: bytes.slice(0) })
+        loadingTask = pdfjsLib.getDocument({
+          data: bytes.slice(0),
+          useSystemFonts: true
+        })
         const pdfDoc = await loadingTask.promise
         if (cancelled) return
 
@@ -105,12 +126,12 @@ export default function PdfRenderer({ tab, onReady, onFail }: Props) {
         }
         renderedPageCache.set(cacheKey, dataUrl)
         setPageDataUrl(dataUrl)
-        onReady()
+        onReadyRef.current()
       } catch (err: any) {
         if (!cancelled) {
           console.error('[PdfRenderer] Failed to render PDF page:', err)
           setError(`Unable to load PDF page ${pageNumber}.`)
-          onFail()
+          onFailRef.current()
         }
       } finally {
         if (loadingTask) {
@@ -128,7 +149,6 @@ export default function PdfRenderer({ tab, onReady, onFail }: Props) {
     return () => {
       cancelled = true
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cacheKey, url, pageNumber, retryTick])
 
   return (

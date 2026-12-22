@@ -53,6 +53,50 @@ export interface PlaylistTab {
     workspaceName?: string;
     embedUrl?: string | null;
     webUrl?: string | null;
+    datasetId?: string | null;
+    pageName?: string | null;
+    pageDisplayName?: string | null;
+  };
+  bbcNews?: {
+    feed?: string;
+    feedName?: string;
+    feedUrl?: string;
+    theme?: 'white' | 'red' | 'dark' | 'slate';
+    headlineDuration?: number;
+    transitionSpeed?: 'instant' | 'fast' | 'smooth';
+    showImages?: boolean;
+    showQrCode?: boolean;
+  };
+  googleSheet?: {
+    contentType?: string;
+    spreadsheetId?: string;
+    spreadsheetName?: string;
+    sheetId?: number;
+    sheetName?: string;
+    range?: string;
+    refreshInterval?: number;
+    theme?: 'dark' | 'light';
+  };
+  m365Excel?: {
+    contentType?: string;
+    itemId?: string;
+    fileName?: string;
+    sheetName?: string;
+    range?: string;
+    refreshInterval?: number;
+    theme?: 'dark' | 'light';
+  };
+  m365Calendar?: {
+    contentType?: string;
+    calendarId?: string;
+    calendarName?: string;
+    daysAhead?: number;
+    timeZone?: string;
+    theme?: 'dark' | 'light';
+    showLocation?: boolean;
+    showDescription?: boolean;
+    showOrganizer?: boolean;
+    refreshInterval?: number;
   };
   pdf?: {
     fileName?: string;

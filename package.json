@@ -1,6 +1,6 @@
 {
   "name": "variabl-player",
-  "version": "1.5.11",
+  "version": "1.5.12",
   "author": {
     "name": "Boredom Technologies LLP"
   },
@@ -76,7 +76,8 @@
       "output": "dist"
     },
     "files": [
-      "out/**/*"
+      "out/**/*",
+      "resources/powerbi-client.min.js"
     ],
     "mac": {
       "target": [

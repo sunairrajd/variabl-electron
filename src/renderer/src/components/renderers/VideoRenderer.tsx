@@ -114,13 +114,13 @@ export default function VideoRenderer({ tab, isActive, isPaused, onFinish, onRea
           key={`${playbackUrl}-${retryTick}`}
           src={playbackUrl}
           playsInline
+          loop
           preload="auto"
           muted={muted}
           onCanPlay={() => {
             setError(null)
             onReady()
           }}
-          onEnded={() => onFinish?.()}
           onError={() => {
             setError('Unable to play this MP4 video.')
             onFail()

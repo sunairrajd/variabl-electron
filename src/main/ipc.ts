@@ -11,6 +11,127 @@ const PDF_CACHE_MAX_BYTES = 300 * 1024 * 1024 // 300 MB bounded LRU disk cache (
 const PDF_SINGLE_MAX_BYTES = 60 * 1024 * 1024 // 60 MB per file safety cap
 const inFlightPdfDownloads = new Map<string, Promise<Buffer>>()
 const inFlightVideoDownloads = new Map<string, Promise<string>>()
+const BACKEND_BASE_URL = 'https://tabrevolver.variabl.co'
+
+const BBC_ALLOWED_FEEDS: Record<string, string> = {
+  world: 'https://feeds.bbci.co.uk/news/world/rss.xml',
+  top: 'https://feeds.bbci.co.uk/news/rss.xml',
+  uk: 'https://feeds.bbci.co.uk/news/uk/rss.xml',
+  business: 'https://feeds.bbci.co.uk/news/business/rss.xml',
+  technology: 'https://feeds.bbci.co.uk/news/technology/rss.xml',
+  science: 'https://feeds.bbci.co.uk/news/science_and_environment/rss.xml',
+  health: 'https://feeds.bbci.co.uk/news/health/rss.xml',
+  entertainment: 'https://feeds.bbci.co.uk/news/entertainment_and_arts/rss.xml',
+  politics: 'https://feeds.bbci.co.uk/news/politics/rss.xml',
+  sport: 'https://feeds.bbci.co.uk/sport/rss.xml'
+}
+
+interface CachedBbcFeed {
+  fetchedAtMs: number
+  articles: Array<{
+    title: string
+    description: string
+    link: string
+    publishedAtMs: number | null
+    imageUrl: string | null
+  }>
+}
+
+const bbcRssCache = new Map<string, CachedBbcFeed>()
+const BBC_CACHE_TTL_MS = 5 * 60 * 1000
+
+function decodeXmlEntities(input: string): string {
+  let text = input.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+  text = text
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&apos;/g, "'")
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
+      const code = parseInt(hex, 16)
+      return Number.isFinite(code) ? String.fromCodePoint(code) : _
+    })
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const code = parseInt(dec, 10)
+      return Number.isFinite(code) ? String.fromCodePoint(code) : _
+    })
+  return text.replace(/<[^>]+>/g, '').trim()
+}
+
+function parseBbcRssXml(xml: string, maxItems = 15): CachedBbcFeed['articles'] {
+  const articles: CachedBbcFeed['articles'] = []
+  const itemRegex = /<item\b[^>]*>([\s\S]*?)<\/item>/gi
+  let match: RegExpExecArray | null
+  while ((match = itemRegex.exec(xml)) !== null && articles.length < maxItems) {
+    const block = match[1]
+    const extract = (tag: string) => {
+      const m = new RegExp(`<${tag}[^>]*>([\\s\\S]*?)<\\/${tag}>`, 'i').exec(block)
+      return m ? decodeXmlEntities(m[1]) : ''
+    }
+    const title = extract('title')
+    if (!title) continue
+    const description = extract('description')
+    const link = extract('link') || 'https://www.bbc.com/news'
+    const pubDateRaw = extract('pubDate')
+    const parsedTime = pubDateRaw ? Date.parse(pubDateRaw) : NaN
+    const publishedAtMs = Number.isFinite(parsedTime) ? parsedTime : null
+
+    const thumbMatch =
+      /<media:thumbnail[^>]+url=["']([^"']+)["']/i.exec(block) ||
+      /<media:content[^>]+url=["']([^"']+)["']/i.exec(block) ||
+      /<enclosure[^>]+url=["']([^"']+)["']/i.exec(block)
+    const imageUrl = thumbMatch ? thumbMatch[1].replace(/\/standard\/\d+\//, '/standard/976/') : null
+
+    articles.push({ title, description, link, publishedAtMs, imageUrl })
+  }
+  return articles
+}
+
+async function fetchBbcRssFeed(feedId?: string, explicitUrl?: string): Promise<CachedBbcFeed['articles']> {
+  const fromId = feedId ? BBC_ALLOWED_FEEDS[feedId.toLowerCase()] : undefined
+  const url =
+    fromId ||
+    (explicitUrl && explicitUrl.startsWith('https://feeds.bbci.co.uk/') ? explicitUrl : BBC_ALLOWED_FEEDS.world)
+
+  const cached = bbcRssCache.get(url)
+  if (cached && Date.now() - cached.fetchedAtMs < BBC_CACHE_TTL_MS && cached.articles.length > 0) {
+    return cached.articles
+  }
+
+  try {
+    const resp = await fetch(url, {
+      headers: {
+        'User-Agent': 'VariablPlayerDesktop/1.5',
+        Accept: 'application/rss+xml, application/xml, text/xml'
+      }
+    })
+    if (!resp.ok) {
+      return cached?.articles || []
+    }
+    const xml = await resp.text()
+    const parsed = parseBbcRssXml(xml)
+    if (parsed.length > 0) {
+      bbcRssCache.set(url, { fetchedAtMs: Date.now(), articles: parsed })
+      return parsed
+    }
+    return cached?.articles || []
+  } catch (err) {
+    console.warn('[BbcRss] Failed fetching feed:', err)
+    return cached?.articles || []
+  }
+}
+
+async function parseJsonOrText(response: Response): Promise<any> {
+  const text = await response.text()
+  if (!text) return null
+  try {
+    return JSON.parse(text)
+  } catch {
+    return { error: text }
+  }
+}
 
 async function getPdfCacheDir(): Promise<string> {
   const dir = path.join(app.getPath('userData'), 'media-cache')
@@ -187,7 +308,10 @@ function getMonitors(): MonitorInfo[] {
 }
 
 /** Registers every renderer→main handler. Call once after `app.whenReady()`. */
-export function registerIpcHandlers(getPendingAuthUrl?: () => string | null): void {
+export function registerIpcHandlers(
+  getPendingAuthUrl?: () => string | null,
+  getPowerBIHostUrl?: () => string
+): void {
   ipcMain.handle('get-monitors', () => getMonitors())
   ipcMain.handle('get-app-version', () => app.getVersion())
   ipcMain.handle('get-system-info', () => ({
@@ -370,5 +494,110 @@ export function registerIpcHandlers(getPendingAuthUrl?: () => string | null): vo
 
   ipcMain.handle('cache-media-video', async (_, url: string) => {
     return cacheMediaVideo(url)
+  })
+
+  ipcMain.handle('get-powerbi-host-url', () => {
+    return getPowerBIHostUrl ? getPowerBIHostUrl() : ''
+  })
+
+  ipcMain.handle('fetch-powerbi-embed', async (_, token: string, payload: any) => {
+    try {
+      const response = await fetch(`${BACKEND_BASE_URL}/api/integrations/powerbi/embed-config`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          'Cache-Control': 'no-cache, no-store, must-revalidate'
+        },
+        body: JSON.stringify(payload)
+      })
+      const body = await parseJsonOrText(response)
+      if (!response.ok) {
+        return { ok: false, status: response.status, errorBody: body }
+      }
+      return { ok: true, status: response.status, data: body }
+    } catch (err: any) {
+      return { ok: false, status: 0, errorBody: { error: err?.message || 'Network error' } }
+    }
+  })
+
+  ipcMain.handle('fetch-google-sheet', async (_, token: string, payload: any) => {
+    try {
+      const response = await fetch(`${BACKEND_BASE_URL}/api/integrations/google/sheet-data`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          'Cache-Control': 'no-cache, no-store, must-revalidate'
+        },
+        body: JSON.stringify(payload)
+      })
+      const body = await parseJsonOrText(response)
+      if (!response.ok) {
+        return { ok: false, status: response.status, errorBody: body }
+      }
+      return { ok: true, status: response.status, data: body }
+    } catch (err: any) {
+      return { ok: false, status: 0, errorBody: { error: err?.message || 'Network error' } }
+    }
+  })
+
+  ipcMain.handle('fetch-m365-excel', async (_, token: string, payload: any) => {
+    try {
+      const encodedItem = encodeURIComponent(payload.itemId || '')
+      const qs = new URLSearchParams()
+      if (payload.playlistId) qs.set('playlistId', payload.playlistId)
+      if (payload.sheetName) qs.set('sheet', payload.sheetName)
+      if (payload.range) qs.set('range', payload.range)
+      qs.set('refreshInterval', String(Math.min(3600, Math.max(30, payload.refreshInterval || 60))))
+      if (payload.forceRefresh) qs.set('force', 'true')
+
+      const response = await fetch(`${BACKEND_BASE_URL}/api/player/microsoft/excel/${encodedItem}?${qs.toString()}`, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Cache-Control': 'no-cache, no-store, must-revalidate'
+        }
+      })
+      const body = await parseJsonOrText(response)
+      if (!response.ok) {
+        return { ok: false, status: response.status, errorBody: body }
+      }
+      return { ok: true, status: response.status, data: body }
+    } catch (err: any) {
+      return { ok: false, status: 0, errorBody: { error: err?.message || 'Network error' } }
+    }
+  })
+
+  ipcMain.handle('fetch-m365-calendar', async (_, token: string, payload: any) => {
+    try {
+      const encodedCal = encodeURIComponent((payload.calendarId || 'primary').trim() || 'primary')
+      const qs = new URLSearchParams()
+      if (payload.playlistId) qs.set('playlistId', payload.playlistId)
+      qs.set('daysAhead', String(payload.daysAhead || 7))
+      qs.set('timeZone', (payload.timeZone || 'UTC').trim() || 'UTC')
+      qs.set('refreshInterval', String(Math.min(3600, Math.max(30, payload.refreshInterval || 60))))
+      if (payload.forceRefresh) qs.set('force', 'true')
+
+      const response = await fetch(`${BACKEND_BASE_URL}/api/player/microsoft/calendar/${encodedCal}?${qs.toString()}`, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Cache-Control': 'no-cache, no-store, must-revalidate'
+        }
+      })
+      const body = await parseJsonOrText(response)
+      if (!response.ok) {
+        return { ok: false, status: response.status, errorBody: body }
+      }
+      return { ok: true, status: response.status, data: body }
+    } catch (err: any) {
+      return { ok: false, status: 0, errorBody: { error: err?.message || 'Network error' } }
+    }
+  })
+
+  ipcMain.handle('fetch-bbc-rss', async (_, feedId?: string, explicitUrl?: string) => {
+    const articles = await fetchBbcRssFeed(feedId, explicitUrl)
+    return { articles }
   })
 }

@@ -11,19 +11,51 @@ import { GradientWaveText } from '@/components/ui/gradient-wave-text'
 import { recordPlaylistRotation, flushPendingRotations } from '@/services/ActivityService'
 
 const isWebsiteTab = (tab: PlaylistTab | null) => {
-  if (!tab) return true;
-  const isYoutube = tab.type === 'youtube' ||
-    tab.faviconURL?.includes('youtube.com') ||
-    tab.url?.includes('youtube.com') ||
-    tab.url?.includes('youtu.be');
-  const isPublicPowerBI =
-    tab.powerbi?.authType === 'public' ||
-    ((tab.type === 'powerbi' || Boolean(tab.powerbi)) &&
-      !tab.powerbi?.contentId &&
-      (tab.powerbi?.embedUrl || tab.url || '').toLowerCase().includes('powerbi.') &&
-      (tab.powerbi?.embedUrl || tab.url || '').toLowerCase().includes('/view'));
-  const isMp4Video = tab.type === 'video' || (!isYoutube && /\.mp4(\?|$|#)/i.test(tab.url || ''))
-  return !['youtube', 'image', 'pdf', 'video', 'message', 'announcement', 'gsheet', 'weather'].includes(tab.type) && !isYoutube && !isPublicPowerBI && !tab.pdf && !isMp4Video;
+  if (!tab) return true
+  const lowerType = (tab.type || '').toLowerCase()
+  const lowerUrl = (tab.url || '').toLowerCase()
+  const isYoutube =
+    lowerType === 'youtube' ||
+    tab.faviconURL?.toLowerCase().includes('youtube.com') ||
+    lowerUrl.includes('youtube.com') ||
+    lowerUrl.includes('youtu.be')
+  const isPowerBI = lowerType === 'powerbi' || Boolean(tab.powerbi)
+  const isBbcNews = lowerType === 'bbcnews' || lowerType === 'bbc_news' || Boolean(tab.bbcNews)
+  const isGoogleSheetPrivate = lowerType === 'google_sheet_private' || Boolean(tab.googleSheet)
+  const isM365Excel = lowerType === 'm365_excel' || Boolean(tab.m365Excel)
+  const isM365Calendar = lowerType === 'm365_calendar' || Boolean(tab.m365Calendar)
+  const isPublicGSheet = lowerType === 'gsheet' || lowerUrl.includes('docs.google.com/spreadsheets')
+  const isMp4Video = lowerType === 'video' || (!isYoutube && /\.(mp4|webm)(\?|$|#)/i.test(lowerUrl))
+  const isNativeType = [
+    'youtube',
+    'image',
+    'pdf',
+    'video',
+    'message',
+    'announcement',
+    'gsheet',
+    'google_sheet_private',
+    'weather',
+    'powerbi',
+    'bbcnews',
+    'bbc_news',
+    'm365_excel',
+    'm365_calendar'
+  ].includes(lowerType)
+
+  return !(
+    isNativeType ||
+    isYoutube ||
+    isPowerBI ||
+    isBbcNews ||
+    isGoogleSheetPrivate ||
+    isM365Excel ||
+    isM365Calendar ||
+    isPublicGSheet ||
+    Boolean(tab.pdf) ||
+    Boolean(tab.weather) ||
+    isMp4Video
+  )
 }
 
 const applyWebviewSettings = (wv: any, tab: PlaylistTab) => {
@@ -431,7 +463,14 @@ export default function PlayerScreen() {
       return undefined
     }
 
-    setLoadedIndices(new Set([0, selectedPlaylist.tabs.length > 1 ? 1 : 0]))
+    const initialLoaded = new Set<number>([0, selectedPlaylist.tabs.length > 1 ? 1 : 0])
+    // Proactively warm Power BI slides during countdown & early slides so reports are ready on Rotation #1
+    selectedPlaylist.tabs.forEach((t, idx) => {
+      if ((t.type || '').toLowerCase() === 'powerbi' || Boolean(t.powerbi)) {
+        initialLoaded.add(idx)
+      }
+    })
+    setLoadedIndices(initialLoaded)
 
     const shouldSkip = useAppStore.getState().skipCountdown
 
@@ -700,17 +739,14 @@ export default function PlayerScreen() {
       onFailCallbackRef.current = () => {
         if (currentRotationIdRef.current !== rotationId) return
         if (rotationTimeoutRef.current) clearTimeout(rotationTimeoutRef.current)
+        // Always show the slide (which renders its own fallback/loading state) instead of skipping it unexpectedly
         changeViewWithTransition(nextIndex, actualPlaylist)
-        setTimeout(() => {
-          const skipIndex = (nextIndex + 1) % actualPlaylist.tabs.length
-          triggerRotation(skipIndex, true)
-        }, 2000)
       }
 
       rotationTimeoutRef.current = setTimeout(() => {
         if (currentRotationIdRef.current !== rotationId) return
-        if (onFailCallbackRef.current) onFailCallbackRef.current()
-      }, 5000)
+        changeViewWithTransition(nextIndex, actualPlaylist)
+      }, 1200)
     }
   }
 
@@ -806,10 +842,8 @@ export default function PlayerScreen() {
   }
 
   const determineCanScroll = (tab: PlaylistTab | null | undefined): boolean => {
-    if (!tab) return true;
-    const isUnscrollableType = ['youtube', 'image', 'announcement', 'message', 'weather', 'powerbi'].includes(tab.type);
-    const isYouTubeUrl = tab.url?.includes('youtube.com') || tab.faviconURL?.includes('youtube.com');
-    return !isUnscrollableType && !isYouTubeUrl;
+    if (!tab) return true
+    return isWebsiteTab(tab)
   }
 
   const determineCanZoom = (tab: PlaylistTab | null | undefined): boolean => {
@@ -941,6 +975,7 @@ export default function PlayerScreen() {
                   </>
                 ) : (
                   <RendererContainer
+                    playlistId={selectedPlaylist?.id || ''}
                     tab={tab}
                     isActive={currentIndex === index}
                     isPaused={isPaused || !firstTabLoaded}

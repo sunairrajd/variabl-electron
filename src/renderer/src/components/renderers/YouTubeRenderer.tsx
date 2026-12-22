@@ -1,5 +1,5 @@
 import { PlaylistTab } from '@/stores/useAppStore'
-import { useEffect, useState, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import SlideUnavailableFallback from './SlideUnavailableFallback'
 
 interface YouTubeTarget {
@@ -12,7 +12,6 @@ interface YouTubeTarget {
 const VIDEO_ID_RE = /^[a-zA-Z0-9_-]{11}$/
 const PLAYLIST_ID_RE = /^[a-zA-Z0-9_-]{10,64}$/
 
-// Do not export this function to avoid Vite Fast Refresh crashes
 function parseYouTubeTarget(rawUrl: string): YouTubeTarget | null {
   if (!rawUrl || !rawUrl.trim()) return null
   const trimmed = rawUrl.trim()
@@ -62,14 +61,14 @@ function parseYouTubeTarget(rawUrl: string): YouTubeTarget | null {
       videoId,
       playlistId,
       isLive: trimmed.toLowerCase().includes('/live/'),
-      isShorts: trimmed.toLowerCase().includes('/shorts/'),
+      isShorts: trimmed.toLowerCase().includes('/shorts/')
     }
   }
 }
 
-function buildCleanEmbedUrl(target: YouTubeTarget, mute: boolean): string {
+function buildEmbedUrl(target: YouTubeTarget, mute: boolean): string {
   const params = new URLSearchParams({
-    autoplay: '0',
+    autoplay: '1',
     mute: mute ? '1' : '0',
     controls: '0',
     disablekb: '1',
@@ -79,8 +78,7 @@ function buildCleanEmbedUrl(target: YouTubeTarget, mute: boolean): string {
     rel: '0',
     playsinline: '1',
     cc_load_policy: '0',
-    enablejsapi: '1',
-    origin: 'https://variabl.co',
+    enablejsapi: '1'
   })
 
   if (target.playlistId && !target.videoId) {
@@ -97,8 +95,37 @@ function buildCleanEmbedUrl(target: YouTubeTarget, mute: boolean): string {
     return `https://www.youtube.com/embed/${target.videoId}?${params.toString()}`
   }
 
+  params.set('loop', '1')
+  params.set('playlist', target.videoId!)
   return `https://www.youtube.com/embed/${target.videoId}?${params.toString()}`
 }
+
+const YOUTUBE_CLEAN_CSS = `
+  .ytp-chrome-top,
+  .ytp-chrome-bottom,
+  .ytp-gradient-top,
+  .ytp-gradient-bottom,
+  .ytp-watermark,
+  .ytp-title,
+  .ytp-show-cards-title,
+  .ytp-pause-overlay,
+  .ytp-endscreen-content,
+  .ytp-ce-element,
+  .ytp-bezel,
+  .ytp-bezel-text-hide,
+  .ytp-cued-thumbnail-overlay,
+  .ytp-large-play-button,
+  .ytp-spinner {
+    opacity: 0 !important;
+    display: none !important;
+    visibility: hidden !important;
+    pointer-events: none !important;
+  }
+  html, body {
+    background: #000 !important;
+    overflow: hidden !important;
+  }
+`
 
 interface Props {
   tab: PlaylistTab
@@ -109,102 +136,166 @@ interface Props {
   onFail: () => void
 }
 
-export default function YouTubeRenderer({ tab, isActive, isPaused, onFinish, onReady, onFail }: Props) {
+/**
+ * Electron-native YouTube signage renderer powered by `<webview>`.
+ *
+ * Why `<webview>` instead of `<iframe origin="https://variabl.co">`:
+ * - In packaged Electron (`file://`), an iframe's parent origin is `null`, so YouTube's
+ *   embed script silently drops every `postMessage` `playVideo`/`pauseVideo` command.
+ * - Inside `<webview>`, `executeJavaScript` runs in YouTube's own origin (`https://www.youtube.com`),
+ *   giving direct control over `#movie_player` and `<video>` with reliable autoplay,
+ *   clean restart from 0:00 on every rotation, and full CSS suppression of YouTube branding
+ *   and pause overlays.
+ */
+export default function YouTubeRenderer({ tab, isActive, isPaused, onReady, onFail }: Props) {
   const target = parseYouTubeTarget(tab.url)
-  const [hasBeenActive, setHasBeenActive] = useState(false)
+  const shouldMute = Boolean(tab.mute)
+  const embedUrl = target ? buildEmbedUrl(target, shouldMute) : null
+
+  const webviewRef = useRef<any>(null)
+  const domReadyRef = useRef(false)
+  const readyFiredRef = useRef(false)
+  const isActiveRef = useRef(isActive)
+  const isPausedRef = useRef(isPaused)
+  const shouldMuteRef = useRef(shouldMute)
+  const isLiveRef = useRef(Boolean(target?.isLive))
+  const hasPlaylistRef = useRef(Boolean(target?.playlistId))
+  const onReadyRef = useRef(onReady)
+  const onFailRef = useRef(onFail)
+
   const [curtainHidden, setCurtainHidden] = useState(false)
   const [loadFailed, setLoadFailed] = useState(false)
   const [retryTick, setRetryTick] = useState(0)
-  const iframeRef = useRef<HTMLIFrameElement>(null)
-  const readyFiredRef = useRef(false)
-  const revealTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const fallbackRevealTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-
-  const onReadyRef = useRef(onReady)
-  const onFailRef = useRef(onFail)
-  const onFinishRef = useRef(onFinish)
 
   useEffect(() => {
+    isActiveRef.current = isActive
+    isPausedRef.current = isPaused
+    shouldMuteRef.current = shouldMute
+    isLiveRef.current = Boolean(target?.isLive)
+    hasPlaylistRef.current = Boolean(target?.playlistId)
     onReadyRef.current = onReady
     onFailRef.current = onFail
-    onFinishRef.current = onFinish
-  }, [onReady, onFail, onFinish])
+  }, [isActive, isPaused, shouldMute, target?.isLive, target?.playlistId, onReady, onFail])
 
-  useEffect(() => {
-    if (isActive) setHasBeenActive(true)
-  }, [isActive])
+  const syncPlaybackState = (restartFromStart: boolean) => {
+    const wv = webviewRef.current
+    if (!wv || !domReadyRef.current) return
 
-  const isPausedRef = useRef(isPaused)
-  useEffect(() => {
-    isPausedRef.current = isPaused
-  }, [isPaused])
+    const active = isActiveRef.current && !isPausedRef.current
+    const mute = shouldMuteRef.current
+    const restart = restartFromStart && !isLiveRef.current && !hasPlaylistRef.current
 
-  // CRITICAL: Construct the iframe URL manually with origin=https://variabl.co
-  // so it matches Electron's Referer/Origin header spoofing and avoids Error 153 / 403.
-  const embedUrl = target ? buildCleanEmbedUrl(target, Boolean(tab.mute)) : null
+    const script = active
+      ? `(function() {
+          try {
+            var p = document.getElementById('movie_player');
+            var v = document.querySelector('video');
+            if (p) {
+              if (${mute}) { if (p.mute) p.mute(); } else { if (p.unMute) p.unMute(); }
+              if (${restart} && p.seekTo) {
+                var ct = p.getCurrentTime ? p.getCurrentTime() : 0;
+                if (ct > 0.25) p.seekTo(0, true);
+              }
+              if (p.playVideo) p.playVideo();
+            }
+            if (v) {
+              v.muted = ${mute};
+              if (${restart} && v.currentTime > 0.25) {
+                try { v.currentTime = 0; } catch (e) {}
+              }
+              var pr = v.play();
+              if (pr && pr.catch) {
+                pr.catch(function() {
+                  v.muted = true;
+                  v.play().catch(function() {});
+                });
+              }
+            }
+            var btn = document.querySelector('.ytp-large-play-button');
+            if (btn && v && v.paused) btn.click();
+          } catch (e) {}
+        })();`
+      : `(function() {
+          try {
+            var p = document.getElementById('movie_player');
+            var v = document.querySelector('video');
+            if (p) {
+              if (p.mute) p.mute();
+              if (${!isLiveRef.current && !hasPlaylistRef.current} && p.seekTo) {
+                try { p.seekTo(0, true); } catch (e) {}
+              }
+              if (p.pauseVideo) p.pauseVideo();
+            }
+            if (v) {
+              v.pause();
+              if (${!isLiveRef.current && !hasPlaylistRef.current}) {
+                try { v.currentTime = 0; } catch (e) {}
+              }
+            }
+          } catch (e) {}
+        })();`
 
-  const clearTimers = () => {
-    if (revealTimerRef.current) {
-      clearTimeout(revealTimerRef.current)
-      revealTimerRef.current = null
-    }
-    if (fallbackRevealTimerRef.current) {
-      clearTimeout(fallbackRevealTimerRef.current)
-      fallbackRevealTimerRef.current = null
-    }
-  }
-
-  const revealCurtainSoon = () => {
-    if (revealTimerRef.current) clearTimeout(revealTimerRef.current)
-    // Allow 450ms after PLAYING so YouTube's initial title text finishes fading behind the black curtain
-    revealTimerRef.current = setTimeout(() => {
-      if (!isPausedRef.current) {
-        setCurtainHidden(true)
-      }
-    }, 450)
-  }
-
-  const hideBehindCurtain = () => {
-    clearTimers()
-    setCurtainHidden(false)
-  }
-
-  const postCommand = (func: string, args: unknown[] = []) => {
-    const iframe = iframeRef.current
-    if (!iframe?.contentWindow) return
     try {
-      iframe.contentWindow.postMessage(
-        JSON.stringify({ event: 'command', func, args }),
-        '*'
-      )
+      wv.executeJavaScript(script).catch(() => {})
     } catch {
-      // ignore
+      // ignore while webview is attaching
     }
   }
 
-  const handleLoad = () => {
-    if (!readyFiredRef.current) {
-      readyFiredRef.current = true
-      setTimeout(() => onReadyRef.current(), 500)
-    }
-    const iframe = iframeRef.current
-    if (iframe?.contentWindow) {
+  // Bind webview lifecycle listeners once per mount/retry
+  useEffect(() => {
+    const wv = webviewRef.current
+    if (!wv || !embedUrl) return
+
+    domReadyRef.current = false
+    readyFiredRef.current = false
+    setCurtainHidden(false)
+
+    const onDomReady = () => {
+      domReadyRef.current = true
+      setLoadFailed(false)
       try {
-        iframe.contentWindow.postMessage(JSON.stringify({ event: 'listening', id: 1 }), '*')
+        wv.insertCSS(YOUTUBE_CLEAN_CSS).catch(() => {})
       } catch {
         // ignore
       }
+      if (!readyFiredRef.current) {
+        readyFiredRef.current = true
+        onReadyRef.current()
+      }
+      syncPlaybackState(true)
+      // Second nudge once YouTube's internal player finishes initializing
+      setTimeout(() => syncPlaybackState(false), 600)
     }
-  }
 
-  const handleError = () => {
-    setLoadFailed(true)
-    if (!readyFiredRef.current) {
-      readyFiredRef.current = true
-      onFailRef.current()
+    const onFailLoad = (ev: any) => {
+      if (ev?.errorCode === -3 || ev?.isMainFrame === false) return
+      setLoadFailed(true)
+      if (!readyFiredRef.current) {
+        readyFiredRef.current = true
+        onFailRef.current()
+      }
     }
-  }
 
+    wv.addEventListener('dom-ready', onDomReady)
+    wv.addEventListener('did-fail-load', onFailLoad)
+
+    const readyFallback = setTimeout(() => {
+      if (!readyFiredRef.current) {
+        readyFiredRef.current = true
+        onReadyRef.current()
+      }
+    }, 3500)
+
+    return () => {
+      clearTimeout(readyFallback)
+      wv.removeEventListener('dom-ready', onDomReady)
+      wv.removeEventListener('did-fail-load', onFailLoad)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [embedUrl, retryTick])
+
+  // Auto-retry after 30s if network load failed
   useEffect(() => {
     if (!loadFailed) return
     const timer = setTimeout(() => {
@@ -214,107 +305,61 @@ export default function YouTubeRenderer({ tab, isActive, isPaused, onFinish, onR
     return () => clearTimeout(timer)
   }, [loadFailed])
 
-  // Fallback timeout in case iframe onload never fires
-  useEffect(() => {
-    readyFiredRef.current = false
-    setLoadFailed(false)
-    hideBehindCurtain()
-    const timeout = setTimeout(() => {
-      if (!readyFiredRef.current) {
-        readyFiredRef.current = true
-        onReadyRef.current()
-      }
-    }, 5000)
-    return () => {
-      clearTimeout(timeout)
-      clearTimers()
-    }
-  }, [embedUrl, retryTick])
-
-  // Handle Play/Pause via postMessage + curtain masking
+  // Drive Play/Pause/Restart whenever active or paused state changes + watch for playing frames
   useEffect(() => {
     if (!isActive || isPaused) {
-      hideBehindCurtain()
-      postCommand('pauseVideo')
+      setCurtainHidden(false)
+      syncPlaybackState(false)
       return
     }
 
-    if (tab.mute) {
-      postCommand('mute')
-    }
-    postCommand('playVideo')
+    syncPlaybackState(true)
+    const nudge1 = setTimeout(() => syncPlaybackState(false), 500)
+    const nudge2 = setTimeout(() => syncPlaybackState(false), 1400)
 
-    // Safety fallback: if YouTube doesn't emit onStateChange(1) within 2.2s, try muted playback and reveal
-    fallbackRevealTimerRef.current = setTimeout(() => {
-      if (!isPausedRef.current) {
-        postCommand('mute')
-        postCommand('playVideo')
-        setCurtainHidden(true)
-      }
-    }, 2200)
-
-    return () => clearTimers()
-  }, [isPaused, isActive, tab.mute])
-
-  // Listen for YouTube player state changes to cleanly lift curtain on PLAYING & re-mask on ENDED
-  useEffect(() => {
-    if (!isActive) return
-
-    const handleMessage = (event: MessageEvent) => {
-      if (!event.origin.includes('youtube.com')) return
-
+    // Poll until video is actually advancing frames, then lift curtain smoothly
+    let revealed = false
+    const checkPlaying = setInterval(async () => {
+      const wv = webviewRef.current
+      if (!wv || !domReadyRef.current || revealed) return
       try {
-        const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data
-        if (data?.event === 'onReady' || data?.event === 'initialDelivery') {
-          if (isActive && !isPausedRef.current) {
-            if (tab.mute) postCommand('mute')
-            postCommand('playVideo')
-          }
-        } else if (data?.event === 'onStateChange') {
-          const state = data?.info
-          if (state === 1) {
-            // PLAYING
-            if (fallbackRevealTimerRef.current) {
-              clearTimeout(fallbackRevealTimerRef.current)
-              fallbackRevealTimerRef.current = null
+        const playing = await wv.executeJavaScript(`
+          (function() {
+            var v = document.querySelector('video');
+            var p = document.getElementById('movie_player');
+            var st = p && p.getPlayerState ? p.getPlayerState() : -1;
+            return Boolean(st === 1 || (v && !v.paused && v.readyState >= 2));
+          })();
+        `)
+        if (playing) {
+          revealed = true
+          setTimeout(() => {
+            if (isActiveRef.current && !isPausedRef.current) {
+              setCurtainHidden(true)
             }
-            revealCurtainSoon()
-          } else if (state === 0) {
-            // ENDED: mask immediately so "More videos" shelf never flashes
-            hideBehindCurtain()
-            if (!target?.playlistId) {
-              onFinishRef.current?.()
-            }
-          } else if (state === 2 && isPausedRef.current) {
-            hideBehindCurtain()
-          }
-        } else if (data?.event === 'onError') {
-          setLoadFailed(true)
-          onFailRef.current()
+          }, 250)
+          clearInterval(checkPlaying)
         }
       } catch {
         // ignore
       }
+    }, 250)
+
+    const fallbackReveal = setTimeout(() => {
+      if (!revealed && isActiveRef.current && !isPausedRef.current) {
+        revealed = true
+        setCurtainHidden(true)
+      }
+    }, 2400)
+
+    return () => {
+      clearTimeout(nudge1)
+      clearTimeout(nudge2)
+      clearTimeout(fallbackReveal)
+      clearInterval(checkPlaying)
     }
-
-    window.addEventListener('message', handleMessage)
-
-    const iframe = iframeRef.current
-    if (iframe?.contentWindow) {
-      setTimeout(() => {
-        try {
-          iframe.contentWindow!.postMessage(
-            JSON.stringify({ event: 'listening', id: 1 }),
-            '*'
-          )
-        } catch {
-          // ignore
-        }
-      }, 600)
-    }
-
-    return () => window.removeEventListener('message', handleMessage)
-  }, [isActive, tab.mute, target?.playlistId])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isActive, isPaused, shouldMute, embedUrl, retryTick])
 
   if (!target || !embedUrl || loadFailed) {
     return (
@@ -327,28 +372,13 @@ export default function YouTubeRenderer({ tab, isActive, isPaused, onFinish, onR
 
   return (
     <div className="w-full h-full bg-black relative overflow-hidden select-none">
-      {/* Vertical overscan clips YouTube's top title/channel bar and bottom logo completely off-screen */}
-      <div
-        className={`absolute inset-x-0 pointer-events-none transition-opacity duration-500 ${
-          isActive || hasBeenActive ? 'opacity-100' : 'opacity-0'
-        }`}
-        style={{
-          top: '-120px',
-          height: 'calc(100% + 240px)',
-        }}
-      >
-        <iframe
-          key={`${embedUrl}-${retryTick}`}
-          ref={iframeRef}
-          src={embedUrl}
-          onLoad={handleLoad}
-          onError={handleError}
-          allow="autoplay; encrypted-media; fullscreen"
-          className="w-full h-full border-0 block pointer-events-none"
-        />
-      </div>
-
-      {/* Black reveal curtain hides thumbnails, red play buttons, title fade-ins, and end-screen shelves */}
+      <webview
+        key={`${embedUrl}-${retryTick}`}
+        ref={webviewRef}
+        src={embedUrl}
+        className="w-full h-full bg-black pointer-events-none"
+      />
+      {/* Black curtain masks initial thumbnail/spinner until frames begin playing */}
       <div
         className={`absolute inset-0 bg-black pointer-events-none z-10 transition-opacity duration-300 ${
           curtainHidden && isActive && !isPaused ? 'opacity-0' : 'opacity-100'

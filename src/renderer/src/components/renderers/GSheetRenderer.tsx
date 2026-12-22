@@ -47,18 +47,21 @@ export default function GSheetRenderer({ tab, onReady, onFail }: Props) {
     onFailRef.current()
   }
 
-  // Format the URL to embed beautifully (hide headers, chrome, etc)
-  let embedUrl = rawUrl;
+  // Format the URL to embed cleanly (hide headers, chrome, etc.)
+  let embedUrl = rawUrl
   try {
-    const urlObj = new URL(embedUrl);
+    const urlObj = new URL(embedUrl)
     if (embedUrl.includes('/pubhtml')) {
-      urlObj.searchParams.set('widget', 'true');
-      urlObj.searchParams.set('headers', 'false');
-      urlObj.searchParams.set('chrome', 'false');
-      embedUrl = urlObj.toString();
+      urlObj.searchParams.set('widget', 'true')
+      urlObj.searchParams.set('headers', 'false')
+      urlObj.searchParams.set('chrome', 'false')
+      embedUrl = urlObj.toString()
+    } else if (urlObj.hostname.includes('docs.google.com') && /\/spreadsheets\/d\/[^/]+\/edit/.test(urlObj.pathname)) {
+      urlObj.pathname = urlObj.pathname.replace(/\/edit.*$/, '/preview')
+      embedUrl = urlObj.toString()
     }
-  } catch (e) {
-    // if URL parsing fails, we fallback to original
+  } catch {
+    // if URL parsing fails, fall back to original
   }
 
   if (loadFailed || !embedUrl) {

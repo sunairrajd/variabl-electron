@@ -1,7 +1,8 @@
 import { app, BrowserWindow, shell, session, protocol } from 'electron'
 import { join, resolve } from 'path'
 import { createReadStream } from 'fs'
-import { stat } from 'fs/promises'
+import { readFile, stat } from 'fs/promises'
+import http from 'http'
 import { Readable } from 'stream'
 import { is } from '@electron-toolkit/utils'
 import { registerIpcHandlers } from './ipc'
@@ -29,8 +30,188 @@ app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled')
 let isQuitting = false
 export const getIsQuitting = () => isQuitting
 
+let localHostServer: http.Server | null = null
+let localPowerBIHostUrl = ''
+
+export const getLocalPowerBIHostUrl = () => localPowerBIHostUrl
+
+const POWERBI_HOST_HTML = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body, #pbi-container {
+      width: 100vw;
+      height: 100vh;
+      background: #0B0D10;
+      overflow: hidden;
+    }
+    #pbi-container iframe {
+      width: 100% !important;
+      height: 100% !important;
+      border: 0 !important;
+      display: block !important;
+    }
+  </style>
+  <script src="/powerbi-client.min.js"></script>
+</head>
+<body>
+  <div id="pbi-container"></div>
+  <script>
+    (function() {
+      var container = document.getElementById('pbi-container');
+      var embedded = null;
+
+      function notify(type, detail) {
+        try {
+          window.parent.postMessage({ source: 'variabl-pbi-host', type: type, detail: detail || null }, '*');
+        } catch (e) {}
+      }
+
+      window.addEventListener('message', function(ev) {
+        var msg = ev && ev.data;
+        if (!msg || msg.target !== 'variabl-pbi-host') return;
+
+        if (msg.type === 'setAccessToken') {
+          if (embedded && embedded.setAccessToken && msg.accessToken) {
+            embedded.setAccessToken(msg.accessToken).catch(function(err) {
+              notify('error', (err && err.message) || 'Token refresh failed');
+            });
+          }
+          return;
+        }
+
+        if (msg.type === 'init') {
+          try {
+            var pbiGlobal = window['powerbi-client'];
+            var pbiService = window.powerbi;
+            if (!pbiGlobal || !pbiService) {
+              notify('error', 'Power BI client SDK failed to initialize');
+              return;
+            }
+            var models = pbiGlobal.models;
+            var isDashboard = String(msg.contentType || '').toLowerCase() === 'dashboard';
+            var isEmbedToken = String(msg.tokenType || '').toLowerCase() === 'embed';
+            var config = isDashboard ? {
+              type: 'dashboard',
+              id: msg.contentId,
+              embedUrl: msg.embedUrl,
+              accessToken: msg.accessToken,
+              tokenType: isEmbedToken ? models.TokenType.Embed : models.TokenType.Aad,
+              pageView: 'fitToWidth'
+            } : {
+              type: 'report',
+              id: msg.contentId,
+              embedUrl: msg.embedUrl,
+              accessToken: msg.accessToken,
+              tokenType: isEmbedToken ? models.TokenType.Embed : models.TokenType.Aad,
+              pageName: msg.pageName || undefined,
+              settings: {
+                panes: {
+                  filters: { visible: false },
+                  pageNavigation: { visible: false }
+                },
+                navContentPaneEnabled: false,
+                filterPaneEnabled: false,
+                background: models.BackgroundType.Default,
+                layoutType: models.LayoutType.FitToPage
+              }
+            };
+
+            pbiService.reset(container);
+            embedded = pbiService.embed(container, config);
+            embedded.on('loaded', function() {
+              notify('loaded');
+            });
+            embedded.on('rendered', function() {
+              notify('rendered');
+            });
+            embedded.on('error', function(event) {
+              var d = event && event.detail ? (event.detail.detailedMessage || event.detail.message || JSON.stringify(event.detail)) : 'Power BI embed error';
+              notify('error', d);
+            });
+          } catch (e) {
+            notify('error', (e && e.message) || 'Power BI initialization error');
+          }
+        }
+      });
+
+      notify('host-ready');
+    })();
+  </script>
+</body>
+</html>`
+
+async function startLocalPowerBIHostServer(): Promise<void> {
+  if (localHostServer) return
+  let sdkBytes: Buffer | null = null
+  const candidates = [
+    join(__dirname, '../../resources/powerbi-client.min.js'),
+    join(process.resourcesPath || '', 'powerbi-client.min.js')
+  ]
+  for (const candidate of candidates) {
+    try {
+      sdkBytes = await readFile(candidate)
+      break
+    } catch {
+      // try next
+    }
+  }
+
+  await new Promise<void>((resolveReady) => {
+    const server = http.createServer((req, res) => {
+      const pathname = (req.url || '/').split('?')[0]
+      if (pathname === '/powerbi-client.min.js') {
+        if (!sdkBytes) {
+          res.writeHead(404)
+          res.end('Not Found')
+          return
+        }
+        res.writeHead(200, {
+          'Content-Type': 'application/javascript; charset=utf-8',
+          'Cache-Control': 'public, max-age=86400'
+        })
+        res.end(sdkBytes)
+        return
+      }
+      if (pathname === '/powerbi-host.html') {
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store'
+        })
+        res.end(POWERBI_HOST_HTML)
+        return
+      }
+      res.writeHead(404)
+      res.end('Not Found')
+    })
+
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address()
+      if (addr && typeof addr === 'object') {
+        localPowerBIHostUrl = `http://localhost:${addr.port}/powerbi-host.html`
+        console.log('[Main] Local Power BI host listening at', localPowerBIHostUrl)
+      }
+      localHostServer = server
+      resolveReady()
+    })
+
+    server.on('error', (err) => {
+      console.error('[Main] Local Power BI host server error:', err)
+      resolveReady()
+    })
+  })
+}
+
 app.on('before-quit', () => {
   isQuitting = true
+  try {
+    localHostServer?.close()
+  } catch {
+    // ignore
+  }
 })
 
 // Restart on uncaught exceptions in the main process
@@ -312,12 +493,17 @@ app.whenReady().then(async () => {
     })
   })
 
-  registerIpcHandlers(() => {
-    const url = pendingAuthUrl
-    pendingAuthUrl = null
-    console.log('[Main] Consumed pending auth URL:', url)
-    return url
-  })
+  await startLocalPowerBIHostServer()
+
+  registerIpcHandlers(
+    () => {
+      const url = pendingAuthUrl
+      pendingAuthUrl = null
+      console.log('[Main] Consumed pending auth URL:', url)
+      return url
+    },
+    () => localPowerBIHostUrl
+  )
 
   // Expose manual install-update
   import('electron').then(({ ipcMain }) => {
