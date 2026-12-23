@@ -1,8 +1,9 @@
 import { PlaylistTab } from '@/stores/useAppStore'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Loader2 } from 'lucide-react'
 import { callWithFreshToken } from '@/services/playerAuth'
 import SlideUnavailableFallback from './SlideUnavailableFallback'
+import excelIcon from '@/assets/apps/excel.svg'
 
 interface M365ExcelDataResponse {
   itemId: string
@@ -25,6 +26,12 @@ interface Props {
   isPaused?: boolean
   onReady: () => void
   onFail: () => void
+}
+
+const NUMERIC_RE = /^[+-]?[$€£¥₹]?\s?\d[\d,.]*\s?%?$/
+function isNumericCell(value: string): boolean {
+  const trimmed = (value || '').trim()
+  return trimmed.length > 0 && NUMERIC_RE.test(trimmed)
 }
 
 const memoryCache = new Map<string, { fetchedAtMs: number; ttlMs: number; data: M365ExcelDataResponse }>()
@@ -187,63 +194,67 @@ export default function M365ExcelRenderer({ playlistId, tab, isActive, isPaused,
   const syncedHm = sheetData?.fetchedAt ? formatHm(sheetData.fetchedAt) : ''
   const colCount = Math.max(1, sheetData?.headers?.length || sheetData?.totalColumns || 0)
 
+  const numericCols = useMemo(() => {
+    const sample = (sheetData?.rows || []).slice(0, 30)
+    return Array.from({ length: colCount }, (_, c) => {
+      let nonEmpty = 0
+      let numeric = 0
+      for (const r of sample) {
+        const v = String(r?.[c] ?? '').trim()
+        if (v) {
+          nonEmpty++
+          if (isNumericCell(v)) numeric++
+        }
+      }
+      return nonEmpty > 0 && numeric * 10 >= nonEmpty * 8
+    })
+  }, [sheetData?.rows, colCount])
+
+  const bgColor = isLight ? '#FFFFFF' : '#111315'
+  const topBarBg = isLight ? '#FAFAFA' : '#16191D'
+  const headerBg = isLight ? '#F4F5F7' : '#1B1F24'
+  const altRowBg = isLight ? '#FAFBFB' : '#14171B'
+  const borderColor = isLight ? '#E2E5EA' : '#282D35'
+  const textPrimary = isLight ? '#111827' : '#F3F4F6'
+  const textBody = isLight ? '#1F2937' : '#D1D5DB'
+  const textMuted = isLight ? '#6B7280' : '#9CA3AF'
+
   return (
     <div
       className="w-full h-full flex flex-col overflow-hidden select-none"
-      style={{ backgroundColor: isLight ? '#F8FAFC' : '#0A111F' }}
+      style={{ backgroundColor: bgColor }}
     >
-      {/* Top Excel Header Bar */}
+      {/* Slim Minimal Header Bar */}
       <div
-        className="flex items-center justify-between gap-4 px-9 py-5 shrink-0"
-        style={{ backgroundColor: isLight ? '#ECFDF3' : '#0F261D' }}
+        className="flex items-center justify-between gap-4 px-5 py-2.5 border-b shrink-0"
+        style={{ backgroundColor: topBarBg, borderColor }}
       >
-        <div className="flex items-center gap-3.5 min-w-0">
-          <div className="w-10 h-10 rounded-[10px] bg-[#21A366] flex items-center justify-center shrink-0">
-            <span className="text-white font-extrabold text-xl leading-none">X</span>
-          </div>
-          <div className="min-w-0">
-            <h1
-              className="text-2xl font-semibold truncate"
-              style={{ color: isLight ? '#0F172A' : '#FFFFFF' }}
-            >
-              {title}
-            </h1>
-            {subtitle && (
-              <p
-                className="text-[13px] font-mono truncate"
-                style={{ color: isLight ? '#047857' : '#86EFAC' }}
-              >
-                {subtitle}
-              </p>
-            )}
-          </div>
+        <div className="flex items-center gap-2.5 min-w-0">
+          <img src={excelIcon} alt="Microsoft Excel" className="w-4 h-4 shrink-0" />
+          <span className="text-[13px] font-semibold truncate" style={{ color: textPrimary }}>
+            {title}
+          </span>
+          {subtitle && (
+            <span className="text-[11px] font-mono truncate" style={{ color: textMuted }}>
+              {subtitle}
+            </span>
+          )}
         </div>
 
         {syncedHm && (
-          <div
-            className="px-3.5 py-1.5 rounded-full font-mono text-[13px] shrink-0"
-            style={{
-              backgroundColor: isLight ? '#DCFCE7' : 'rgba(255,255,255,0.08)',
-              color: isLight
-                ? fromOfflineCache
-                  ? '#92400E'
-                  : '#166534'
-                : fromOfflineCache
-                  ? '#FDE68A'
-                  : '#BBF7D0'
-            }}
-          >
-            {fromOfflineCache ? `Cached · ${syncedHm}` : `Updated ${syncedHm}`}
-          </div>
+          <span className="text-[11px] font-mono shrink-0" style={{ color: textMuted }}>
+            {fromOfflineCache ? 'Cached ' : ''}
+            {syncedHm} · {sheetData?.totalRows ?? sheetData?.rows?.length ?? 0} rows
+          </span>
         )}
       </div>
 
-      {/* Main Content */}
-      <div className="flex-1 min-h-0 p-6 flex flex-col">
+      {/* Full-Bleed Crisp Spreadsheet Grid */}
+      <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
         {isLoading && !sheetData ? (
-          <div className="flex-1 flex flex-col items-center justify-center gap-3.5">
-            <Loader2 className="w-10 h-10 animate-spin text-[#21A366]" />
-            <span className="text-base" style={{ color: isLight ? '#64748B' : '#94A3B8' }}>
+          <div className="flex-1 flex flex-col items-center justify-center gap-2.5">
+            <Loader2 className="w-6 h-6 animate-spin text-[#21A366]" />
+            <span className="text-[13px]" style={{ color: textMuted }}>
               Loading Excel workbook…
             </span>
           </div>
@@ -251,31 +262,24 @@ export default function M365ExcelRenderer({ playlistId, tab, isActive, isPaused,
           <SlideUnavailableFallback slideTitle={title} fixHint={errorMessage} />
         ) : !sheetData || !sheetData.headers || sheetData.headers.length === 0 ? (
           <div className="flex-1 flex items-center justify-center">
-            <span className="text-lg" style={{ color: isLight ? '#64748B' : '#94A3B8' }}>
+            <span className="text-sm" style={{ color: textMuted }}>
               This worksheet has no visible rows.
             </span>
           </div>
         ) : (
-          <div
-            className="flex-1 min-h-0 rounded-2xl border overflow-auto"
-            style={{
-              borderColor: isLight ? '#E2E8F0' : '#1E293B',
-              backgroundColor: isLight ? '#FFFFFF' : '#0F172A'
-            }}
-          >
+          <div className="flex-1 overflow-auto">
             <table className="w-full border-collapse text-left">
-              <thead
-                className="sticky top-0 z-10"
-                style={{ backgroundColor: isLight ? '#F1F5F9' : '#16253D' }}
-              >
+              <thead className="sticky top-0 z-10" style={{ backgroundColor: headerBg }}>
                 <tr>
                   {sheetData.headers.map((heading, idx) => (
                     <th
                       key={idx}
-                      className="px-5 py-4 text-[17px] font-semibold whitespace-nowrap"
-                      style={{ color: isLight ? '#065F46' : '#86EFAC' }}
+                      className={`px-3 py-2 text-[12.5px] font-semibold border-b border-r last:border-r-0 whitespace-nowrap ${
+                        numericCols[idx] ? 'text-right' : 'text-left'
+                      }`}
+                      style={{ color: textPrimary, borderColor }}
                     >
-                      {heading || `Column ${idx + 1}`}
+                      {heading || `Col ${idx + 1}`}
                     </th>
                   ))}
                 </tr>
@@ -284,29 +288,23 @@ export default function M365ExcelRenderer({ playlistId, tab, isActive, isPaused,
                 {(sheetData.rows || []).map((row, rowIdx) => (
                   <tr
                     key={rowIdx}
-                    style={{
-                      backgroundColor:
-                        rowIdx % 2 === 0
-                          ? isLight
-                            ? '#FFFFFF'
-                            : '#0F172A'
-                          : isLight
-                            ? '#F8FAFC'
-                            : '#152036'
-                    }}
+                    style={{ backgroundColor: rowIdx % 2 === 1 ? altRowBg : bgColor }}
                   >
-                    {Array.from({ length: colCount }).map((_, c) => (
-                      <td
-                        key={c}
-                        className="px-5 py-3.5 text-[16px]"
-                        style={{
-                          color: isLight ? '#1E293B' : '#F1F5F9',
-                          fontWeight: c === 0 ? 500 : 400
-                        }}
-                      >
-                        {row?.[c] ?? ''}
-                      </td>
-                    ))}
+                    {Array.from({ length: colCount }).map((_, c) => {
+                      const val = String(row?.[c] ?? '')
+                      const alignRight = numericCols[c] || isNumericCell(val)
+                      return (
+                        <td
+                          key={c}
+                          className={`px-3 py-1.5 text-[12.5px] border-b border-r last:border-r-0 whitespace-nowrap max-w-[280px] truncate ${
+                            alignRight ? 'text-right font-mono tabular-nums' : 'text-left'
+                          }`}
+                          style={{ color: textBody, borderColor }}
+                        >
+                          {val}
+                        </td>
+                      )
+                    })}
                   </tr>
                 ))}
               </tbody>

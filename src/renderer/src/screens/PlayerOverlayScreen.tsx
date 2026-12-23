@@ -4,96 +4,92 @@ import scrollIcon from '@/assets/scroll.svg'
 import zoomIcon from '@/assets/zoom.svg'
 import { PlaylistTab } from '@/stores/useAppStore'
 
+import bbcnewsIcon from '@/assets/apps/bbcnews.svg'
 import browserIcon from '@/assets/apps/browser.svg'
+import excelIcon from '@/assets/apps/excel.svg'
 import grafanaIcon from '@/assets/apps/grafana.svg'
 import imageIcon from '@/assets/apps/image.svg'
 import pdfIcon from '@/assets/apps/pdf.svg'
 import videoIcon from '@/assets/apps/video.svg'
 import lookerIcon from '@/assets/apps/looker.svg'
 import messageIcon from '@/assets/apps/message.svg'
+import outlookCalendarIcon from '@/assets/apps/outlook-calendar.svg'
 import powerbiIcon from '@/assets/apps/powerbi.svg'
 import sheetsIcon from '@/assets/apps/sheets.svg'
 import weatherIcon from '@/assets/apps/weather.svg'
 import youtubeIcon from '@/assets/apps/youtube.svg'
 
-const getTabIcon = (tab: PlaylistTab) => {
-  if (!tab) return browserIcon
+const getTabVisual = (tab: PlaylistTab): { icon: string; bgColor: string; isBrowser: boolean } => {
+  if (!tab) return { icon: browserIcon, bgColor: '#FFFDF5', isBrowser: true }
 
-  const type = tab.type?.toLowerCase()
+  const type = tab.type?.toLowerCase() || ''
   const url = tab.url?.toLowerCase() || ''
+  const favicon = tab.faviconURL?.toLowerCase() || ''
 
-  if (type === 'youtube' || url.includes('youtube.com') || url.includes('youtu.be')) {
-    return youtubeIcon
+  if (type === 'google_sheet_private' || Boolean(tab.googleSheet)) {
+    return { icon: sheetsIcon, bgColor: '#EEFFF4', isBrowser: false }
   }
-  if (type === 'image') {
-    return imageIcon
+  if (type === 'm365_excel' || Boolean(tab.m365Excel)) {
+    return { icon: excelIcon, bgColor: '#ECFDF3', isBrowser: false }
+  }
+  if (type === 'm365_calendar' || Boolean(tab.m365Calendar)) {
+    return { icon: outlookCalendarIcon, bgColor: '#EFF6FF', isBrowser: false }
   }
   if (type === 'pdf' || Boolean(tab.pdf)) {
-    return pdfIcon
+    return { icon: pdfIcon, bgColor: '#FEF2F2', isBrowser: false }
   }
-  if (type === 'video' || /\.mp4(\?|$|#)/i.test(url)) {
-    return videoIcon
+  if (type === 'weather' || Boolean(tab.weather)) {
+    return { icon: weatherIcon, bgColor: '#EFF6FF', isBrowser: false }
+  }
+  if (type === 'bbcnews' || type === 'bbc_news' || Boolean(tab.bbcNews)) {
+    return { icon: bbcnewsIcon, bgColor: '#FEF2F2', isBrowser: false }
+  }
+  if (type === 'powerbi' || Boolean(tab.powerbi) || url.includes('powerbi.com')) {
+    return { icon: powerbiIcon, bgColor: '#FFFBEA', isBrowser: false }
+  }
+  if (
+    type === 'youtube' ||
+    favicon.includes('youtube.com') ||
+    url.includes('youtube.com') ||
+    url.includes('youtu.be')
+  ) {
+    return { icon: youtubeIcon, bgColor: '#FFF2EE', isBrowser: false }
+  }
+  if (type === 'image') {
+    return { icon: imageIcon, bgColor: '#EEF7FF', isBrowser: false }
   }
   if (type === 'message' || type === 'announcement') {
-    return messageIcon
-  }
-  if (type === 'weather') {
-    return weatherIcon
-  }
-  if (type === 'powerbi' || url.includes('powerbi.com')) {
-    return powerbiIcon
+    return { icon: messageIcon, bgColor: '#EEFFFF', isBrowser: false }
   }
   if (type === 'gsheet' || url.includes('docs.google.com/spreadsheets')) {
-    return sheetsIcon
+    return { icon: sheetsIcon, bgColor: '#EEFFF4', isBrowser: false }
+  }
+  if (type === 'video' || /\.(mp4|webm|m3u8)(\?|$|#)/i.test(url)) {
+    return { icon: videoIcon, bgColor: '#F5F3FF', isBrowser: false }
   }
   if (url.includes('looker') || url.includes('lookerstudio.google.com')) {
-    return lookerIcon
+    return { icon: lookerIcon, bgColor: '#FFFBEE', isBrowser: false }
   }
   if (url.includes('grafana')) {
-    return grafanaIcon
+    return { icon: grafanaIcon, bgColor: '#FFFAEE', isBrowser: false }
   }
 
-  return browserIcon
+  return { icon: browserIcon, bgColor: '#FFFDF5', isBrowser: true }
 }
 
-const getTabBgColor = (tab: PlaylistTab) => {
-  if (!tab) return '#FFFDF5'
-
-  const type = tab.type?.toLowerCase()
-  const url = tab.url?.toLowerCase() || ''
-
-  if (type === 'youtube' || url.includes('youtube.com') || url.includes('youtu.be')) {
-    return '#FFF2EE'
+const getSafeFaviconSrc = (tab: PlaylistTab): string => {
+  const rawFavicon = tab.faviconURL?.trim() || ''
+  if (/^(https?:|data:)/i.test(rawFavicon)) {
+    return rawFavicon
   }
-  if (type === 'image') {
-    return '#EEF7FF'
+  const rawUrl = tab.url?.trim() || ''
+  if (!rawUrl) return ''
+  try {
+    const parsed = new URL(/^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`)
+    return `https://www.google.com/s2/favicons?domain=${parsed.hostname}&sz=64`
+  } catch {
+    return ''
   }
-  if (type === 'pdf' || Boolean(tab.pdf)) {
-    return '#FEF2F2'
-  }
-  if (type === 'video' || /\.mp4(\?|$|#)/i.test(url)) {
-    return '#F5F3FF'
-  }
-  if (type === 'message' || type === 'announcement') {
-    return '#EEFFFF'
-  }
-  if (type === 'weather') {
-    return '#EFF6FF'
-  }
-  if (type === 'powerbi' || url.includes('powerbi.com')) {
-    return '#FFFBEA'
-  }
-  if (type === 'gsheet' || url.includes('docs.google.com/spreadsheets')) {
-    return '#EEFFF4'
-  }
-  if (url.includes('looker') || url.includes('lookerstudio.google.com')) {
-    return '#FFFBEE'
-  }
-  if (url.includes('grafana')) {
-    return '#FFFAEE'
-  }
-
-  return '#FFFDF5'
 }
 
 interface PlayerOverlayScreenProps {
@@ -456,8 +452,8 @@ export default function PlayerOverlayScreen({
               {tabs.map((tab, i) => {
                 const isActive = i === currentIndex;
                 const isPast = i < currentIndex;
-                const icon = getTabIcon(tab)
-                const bgColor = getTabBgColor(tab)
+                const { icon, bgColor, isBrowser } = getTabVisual(tab)
+                const faviconSrc = isBrowser ? getSafeFaviconSrc(tab) : ''
                 return (
                   <div
                     key={i}
@@ -471,21 +467,18 @@ export default function PlayerOverlayScreen({
                   >
                     <div className="relative h-1/2 w-1/2 flex items-center justify-center">
                       <img src={icon} className="h-full w-full object-contain" alt={tab.type || 'tab'} />
-                      {icon === browserIcon && (tab.faviconURL || tab.url) && (() => {
-                        const faviconSrc = tab.faviconURL || (tab.url ? `https://www.google.com/s2/favicons?domain=${new URL(tab.url.startsWith('http') ? tab.url : `https://${tab.url}`).hostname}&sz=64` : '');
-                        return faviconSrc ? (
-                          <div className="absolute -bottom-[20%] -right-[20%] w-[90%] h-[90%] bg-white rounded-full flex items-center justify-center shadow-xs ">
-                            <img
-                              src={faviconSrc}
-                              className="w-[90%] h-[90%] rounded-full object-contain"
-                              alt="favicon"
-                              onError={(e) => {
-                                (e.currentTarget.parentElement as HTMLElement).style.display = 'none';
-                              }}
-                            />
-                          </div>
-                        ) : null;
-                      })()}
+                      {faviconSrc && (
+                        <div className="absolute -bottom-[20%] -right-[20%] w-[90%] h-[90%] bg-white rounded-full flex items-center justify-center shadow-xs ">
+                          <img
+                            src={faviconSrc}
+                            className="w-[90%] h-[90%] rounded-full object-contain"
+                            alt="favicon"
+                            onError={(e) => {
+                              (e.currentTarget.parentElement as HTMLElement).style.display = 'none';
+                            }}
+                          />
+                        </div>
+                      )}
                     </div>
                   </div>
                 )

@@ -1,5 +1,5 @@
 import { PlaylistTab } from '@/stores/useAppStore'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Loader2 } from 'lucide-react'
 import { callWithFreshToken } from '@/services/playerAuth'
 import SlideUnavailableFallback from './SlideUnavailableFallback'
@@ -26,6 +26,12 @@ interface Props {
   isPaused?: boolean
   onReady: () => void
   onFail: () => void
+}
+
+const NUMERIC_RE = /^[+-]?[$€£¥₹]?\s?\d[\d,.]*\s?%?$/
+function isNumericCell(value: string): boolean {
+  const trimmed = (value || '').trim()
+  return trimmed.length > 0 && NUMERIC_RE.test(trimmed)
 }
 
 const memoryCache = new Map<string, { fetchedAtMs: number; ttlMs: number; data: GoogleSheetDataResponse }>()
@@ -57,10 +63,10 @@ function writeOfflineCache(key: string, data: GoogleSheetDataResponse): void {
   }
 }
 
-function formatClockTime(ts: number): string {
+function formatHm(ts: number): string {
   if (!ts) return 'Live'
   try {
-    return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
+    return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })
   } catch {
     return 'Live'
   }
@@ -190,107 +196,92 @@ export default function GoogleSheetPrivateRenderer({ playlistId, tab, isActive, 
     sheetData?.range || cfg?.range || ''
   ].filter(Boolean)
   const subtitle = subtitleParts.join(' · ')
-
   const colCount = Math.max(1, sheetData?.totalColumns || sheetData?.headers?.length || 0)
+
+  const numericCols = useMemo(() => {
+    const sample = (sheetData?.rows || []).slice(0, 30)
+    return Array.from({ length: colCount }, (_, c) => {
+      let nonEmpty = 0
+      let numeric = 0
+      for (const r of sample) {
+        const v = String(r?.[c] ?? '').trim()
+        if (v) {
+          nonEmpty++
+          if (isNumericCell(v)) numeric++
+        }
+      }
+      return nonEmpty > 0 && numeric * 10 >= nonEmpty * 8
+    })
+  }, [sheetData?.rows, colCount])
+
+  const bgColor = isLight ? '#FFFFFF' : '#111315'
+  const topBarBg = isLight ? '#FAFAFA' : '#16191D'
+  const headerBg = isLight ? '#F4F5F7' : '#1B1F24'
+  const altRowBg = isLight ? '#FAFBFB' : '#14171B'
+  const borderColor = isLight ? '#E2E5EA' : '#282D35'
+  const textPrimary = isLight ? '#111827' : '#F3F4F6'
+  const textBody = isLight ? '#1F2937' : '#D1D5DB'
+  const textMuted = isLight ? '#6B7280' : '#9CA3AF'
 
   return (
     <div
       className="w-full h-full flex flex-col overflow-hidden select-none"
-      style={{
-        backgroundColor: isLight ? '#F8FAFC' : '#0B1120',
-        padding: '32px 40px'
-      }}
+      style={{ backgroundColor: bgColor }}
     >
-      {/* Top Signage Header */}
-      <div className="flex items-center justify-between gap-4 pb-5 shrink-0">
-        <div className="flex items-center gap-3.5 min-w-0">
-          <div
-            className="w-11 h-11 rounded-xl flex items-center justify-center shrink-0 border"
-            style={{
-              backgroundColor: isLight ? '#ECFDF3' : 'rgba(20, 83, 45, 0.45)',
-              borderColor: isLight ? 'rgba(22, 163, 74, 0.35)' : 'rgba(34, 197, 94, 0.35)'
-            }}
-          >
-            <img src={sheetsIcon} alt="Google Sheets" className="w-6 h-6" />
-          </div>
-          <div className="min-w-0">
-            <h1
-              className="text-2xl font-semibold truncate"
-              style={{ color: isLight ? '#0F172A' : '#FFFFFF' }}
-            >
-              {title}
-            </h1>
-            {subtitle && (
-              <p
-                className="text-sm truncate"
-                style={{ color: isLight ? '#64748B' : '#94A3B8' }}
-              >
-                {subtitle}
-              </p>
-            )}
-          </div>
+      {/* Slim Minimal Header Bar */}
+      <div
+        className="flex items-center justify-between gap-4 px-5 py-2.5 border-b shrink-0"
+        style={{ backgroundColor: topBarBg, borderColor }}
+      >
+        <div className="flex items-center gap-2.5 min-w-0">
+          <img src={sheetsIcon} alt="Google Sheets" className="w-4 h-4 shrink-0" />
+          <span className="text-[13px] font-semibold truncate" style={{ color: textPrimary }}>
+            {title}
+          </span>
+          {subtitle && (
+            <span className="text-[11px] font-mono truncate" style={{ color: textMuted }}>
+              {subtitle}
+            </span>
+          )}
         </div>
 
         {sheetData && (
-          <div
-            className="flex items-center gap-2 px-3.5 py-1.5 rounded-full border shrink-0 text-[13px] font-medium"
-            style={{
-              backgroundColor: isLight ? '#F1F5F9' : '#1E293B',
-              borderColor: isLight ? '#E2E8F0' : '#273548',
-              color: isLight ? '#334155' : '#CBD5E1'
-            }}
-          >
-            <span
-              className="w-2 h-2 rounded-full"
-              style={{ backgroundColor: fromOfflineCache ? '#F59E0B' : isLight ? '#16A34A' : '#22C55E' }}
-            />
-            <span>
-              {fromOfflineCache ? 'Cached · ' : 'Updated '}
-              {formatClockTime(sheetData.fetchedAt)} · {sheetData.totalRows} rows
-            </span>
-          </div>
+          <span className="text-[11px] font-mono shrink-0" style={{ color: textMuted }}>
+            {fromOfflineCache ? 'Cached ' : ''}
+            {formatHm(sheetData.fetchedAt)} · {sheetData.totalRows} rows
+          </span>
         )}
       </div>
 
-      {/* Main Table Card */}
-      <div
-        className="flex-1 min-h-0 rounded-[18px] border overflow-hidden flex flex-col"
-        style={{
-          backgroundColor: isLight ? '#FFFFFF' : '#111827',
-          borderColor: isLight ? '#E2E8F0' : '#273548'
-        }}
-      >
+      {/* Full-Bleed Crisp Spreadsheet Grid */}
+      <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
         {isLoading && !sheetData ? (
-          <div className="flex-1 flex flex-col items-center justify-center gap-3">
-            <Loader2 className="w-7 h-7 animate-spin text-[#DAFA51]" />
-            <span className="text-sm" style={{ color: isLight ? '#64748B' : '#94A3B8' }}>
-              Loading Google Sheet data…
+          <div className="flex-1 flex flex-col items-center justify-center gap-2.5">
+            <Loader2 className="w-6 h-6 animate-spin text-[#16A34A]" />
+            <span className="text-[13px]" style={{ color: textMuted }}>
+              Loading Google Sheet…
             </span>
           </div>
         ) : errorMessage && !sheetData ? (
           <SlideUnavailableFallback slideTitle={title} fixHint={errorMessage} />
         ) : !sheetData || ((sheetData.headers?.length || 0) === 0 && (sheetData.rows?.length || 0) === 0) ? (
           <div className="flex-1 flex items-center justify-center">
-            <span className="text-base" style={{ color: isLight ? '#64748B' : '#94A3B8' }}>
+            <span className="text-sm" style={{ color: textMuted }}>
               This worksheet or range is currently empty.
             </span>
           </div>
         ) : (
           <div className="flex-1 overflow-auto">
             <table className="w-full border-collapse text-left">
-              <thead
-                className="sticky top-0 z-10"
-                style={{ backgroundColor: isLight ? '#F1F5F9' : '#1E293B' }}
-              >
+              <thead className="sticky top-0 z-10" style={{ backgroundColor: headerBg }}>
                 <tr>
                   {Array.from({ length: colCount }).map((_, c) => (
                     <th
                       key={c}
-                      className="px-5 py-3.5 text-[15px] font-semibold border-b whitespace-nowrap"
-                      style={{
-                        color: isLight ? '#0F172A' : '#F8FAFC',
-                        borderColor: isLight ? '#E2E8F0' : '#273548'
-                      }}
+                      className={`px-3 py-2 text-[12.5px] font-semibold border-b border-r last:border-r-0 whitespace-nowrap ${
+                        numericCols[c] ? 'text-right' : 'text-left'
+                      }`}
+                      style={{ color: textPrimary, borderColor }}
                     >
                       {sheetData.headers?.[c] || `Col ${c + 1}`}
                     </th>
@@ -301,30 +292,23 @@ export default function GoogleSheetPrivateRenderer({ playlistId, tab, isActive, 
                 {(sheetData.rows || []).map((row, rIdx) => (
                   <tr
                     key={rIdx}
-                    style={{
-                      backgroundColor:
-                        rIdx % 2 === 0
-                          ? isLight
-                            ? '#FFFFFF'
-                            : '#111827'
-                          : isLight
-                            ? '#F8FAFC'
-                            : '#0F172A'
-                    }}
+                    style={{ backgroundColor: rIdx % 2 === 1 ? altRowBg : bgColor }}
                   >
-                    {Array.from({ length: colCount }).map((_, c) => (
-                      <td
-                        key={c}
-                        className="px-5 py-3 text-[15px] border-b"
-                        style={{
-                          color: isLight ? '#334155' : '#E2E8F0',
-                          borderColor: isLight ? '#E2E8F0' : '#1E293B',
-                          fontWeight: c === 0 ? 500 : 400
-                        }}
-                      >
-                        {row?.[c] ?? ''}
-                      </td>
-                    ))}
+                    {Array.from({ length: colCount }).map((_, c) => {
+                      const val = String(row?.[c] ?? '')
+                      const alignRight = numericCols[c] || isNumericCell(val)
+                      return (
+                        <td
+                          key={c}
+                          className={`px-3 py-1.5 text-[12.5px] border-b border-r last:border-r-0 whitespace-nowrap max-w-[280px] truncate ${
+                            alignRight ? 'text-right font-mono tabular-nums' : 'text-left'
+                          }`}
+                          style={{ color: textBody, borderColor }}
+                        >
+                          {val}
+                        </td>
+                      )
+                    })}
                   </tr>
                 ))}
               </tbody>
