@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { useAppStore } from '@/stores/useAppStore'
 import { useAuthStore } from '@/stores/useAuthStore'
-import { AuroraBackground } from '@/components/ui/aurora-background'
 import { X, Monitor, ExternalLink, MoreHorizontal, LogOut, RefreshCw, Minus, MessageCircle } from 'lucide-react'
 import { db, doc, onSnapshot } from '@/lib/firebase'
 import { getStoredScreenId } from '@/services/DeviceSyncService'
@@ -152,7 +151,15 @@ export default function InactiveScreen() {
   }
 
   return (
-    <AuroraBackground className="w-full relative">
+    <main>
+      <div
+        className="relative flex flex-col h-[100vh] w-full items-center justify-center text-slate-950 overflow-hidden"
+        style={{
+          background:
+            'radial-gradient(ellipse 80% 60% at 85% 0%, rgba(147, 197, 253, 0.35), transparent 65%), radial-gradient(ellipse 60% 50% at 15% 100%, rgba(199, 210, 254, 0.25), transparent 60%), #fafafa'
+        }}
+      >
+        <div className="relative z-10 w-full flex-1 flex flex-col">
       <div className="flex flex-col justify-between items-center w-full h-full p-[3vw] opacity-0 animate-screen-enter relative z-10">
 
         <div className="absolute top-2 right-4 pointer-events-auto flex items-center gap-2 z-50">
@@ -239,7 +246,7 @@ export default function InactiveScreen() {
           </div>
 
           {/* Card */}
-          <div className="bg-white/60 backdrop-blur-md rounded-[1.5vw] py-[2vw] px-[3vw] border border-white/80 shadow-sm flex flex-col items-center min-w-[340px]">
+          <div className="bg-white/85 rounded-[1.5vw] py-[2vw] px-[3vw] border border-slate-200/70 shadow-sm flex flex-col items-center min-w-[340px]">
             <Monitor className="w-[2vw] h-[2vw] min-w-[24px] min-h-[24px] text-slate-400 mb-[1vw]" strokeWidth={1.5} />
             <h2 className="text-slate-600 font-semibold text-[clamp(0.9rem,1.1vw,1.3rem)] mb-[0.3vw]">{displayName}</h2>
             <p className="text-slate-500/80 text-[clamp(0.7rem,0.8vw,1rem)] mb-[1.5vw] tracking-wide">
@@ -320,7 +327,9 @@ export default function InactiveScreen() {
           </div>
         </div>
       )}
-    </AuroraBackground>
+        </div>
+      </div>
+    </main>
   )
 }
 

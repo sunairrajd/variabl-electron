@@ -8,8 +8,6 @@ import { db, doc, getDoc } from '@/lib/firebase'
 import { ArrowLeft } from 'lucide-react'
 import { trackPageView } from '@/lib/analytics'
 
-import { AuroraBackground } from '@/components/ui/aurora-background'
-
 export type OnboardingStep = 'splash' | 'intro' | 'signin' | 'checking'
 
 export default function OnboardingScreen() {
@@ -254,7 +252,15 @@ export default function OnboardingScreen() {
   }
 
   return (
-    <AuroraBackground className="w-full relative">
+    <main>
+      <div
+        className="relative flex flex-col h-[100vh] w-full items-center justify-center text-slate-950 overflow-hidden"
+        style={{
+          background:
+            'radial-gradient(ellipse 80% 60% at 85% 0%, rgba(147, 197, 253, 0.35), transparent 65%), radial-gradient(ellipse 60% 50% at 15% 100%, rgba(199, 210, 254, 0.25), transparent 60%), #fafafa'
+        }}
+      >
+        <div className="relative z-10 w-full flex-1 flex flex-col">
       {showBackButton && (
         <button
           onClick={handleBack}
@@ -297,7 +303,9 @@ export default function OnboardingScreen() {
           <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-slate-600"></div>
         </div>
       )}
-    </AuroraBackground>
+        </div>
+      </div>
+    </main>
   )
 }
 
