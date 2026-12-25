@@ -1,5 +1,5 @@
 import { useEffect, useState, useRef } from 'react'
-import { Play, Pause, SkipForward, SkipBack, X, Search, Maximize, Link2, ArrowUp, ArrowDown, ArrowUpDown } from 'lucide-react'
+import { Play, Pause, SkipForward, SkipBack, X, Search, Maximize, Link2, ArrowUp, ArrowDown, ArrowUpDown, Clock } from 'lucide-react'
 import scrollIcon from '@/assets/scroll.svg'
 import zoomIcon from '@/assets/zoom.svg'
 import { PlaylistTab } from '@/stores/useAppStore'
@@ -112,6 +112,9 @@ interface PlayerOverlayScreenProps {
   canScroll: boolean
   canZoom: boolean
   durationSeconds: number
+  clockSyncActive?: boolean
+  clockSyncSupported?: boolean
+  onToggleClockSync?: () => void
 }
 
 export default function PlayerOverlayScreen({
@@ -133,7 +136,10 @@ export default function PlayerOverlayScreen({
   onFullscreenToggle,
   canScroll,
   canZoom,
-  durationSeconds
+  durationSeconds,
+  clockSyncActive = false,
+  clockSyncSupported = false,
+  onToggleClockSync
 }: PlayerOverlayScreenProps) {
   const [isVisible, setIsVisible] = useState(false)
   const hideTimeoutRef = useRef<NodeJS.Timeout | null>(null)
@@ -418,6 +424,38 @@ export default function PlayerOverlayScreen({
               </div>
             )}
           </div>
+
+          {/* Clock Sync (NTP multi-screen alignment) */}
+          {onToggleClockSync && (
+            <button
+              onClick={() => {
+                setActiveDropdown(null)
+                onToggleClockSync()
+                showToast(
+                  clockSyncActive
+                    ? 'Multi-screen clock sync disabled'
+                    : 'Multi-screen clock sync enabled'
+                )
+              }}
+              disabled={!clockSyncSupported}
+              title={
+                !clockSyncSupported
+                  ? 'Clock sync unavailable (playlist contains an infinite slide)'
+                  : clockSyncActive
+                    ? 'Clock Sync: ON (aligned to wall clock)'
+                    : 'Clock Sync: OFF'
+              }
+              className={`flex h-10 w-10 items-center justify-center rounded-xl shadow-sm transition focus:ring-2 focus:ring-white focus:outline-none ${
+                !clockSyncSupported
+                  ? 'opacity-40 cursor-not-allowed bg-white/50 text-black'
+                  : clockSyncActive
+                    ? 'bg-[#DAFA51] text-[#0A600D] hover:bg-[#EEFFA6] hover:scale-105 active:scale-95'
+                    : 'bg-white text-black hover:bg-gray-50 hover:scale-105 active:scale-95'
+              }`}
+            >
+              <Clock className="h-5 w-5" strokeWidth={2.5} />
+            </button>
+          )}
 
           {/* Fullscreen */}
           <button

@@ -7,6 +7,8 @@ interface Props {
   tab: PlaylistTab
   isActive: boolean
   isPaused?: boolean
+  syncOffsetMs?: number
+  syncOffsetCapturedAt?: number
   onFinish?: () => void
   onReady: () => void
   onFail: () => void
@@ -19,7 +21,17 @@ interface Props {
  * - Streams directly from local SSD via `variabl-media://local/<sha256>.mp4` with Range support
  *   so playback starts instantaneously with zero network buffering.
  */
-export default function VideoRenderer({ tab, isActive, isPaused, onFinish, onReady, onFail }: Props) {
+export default function VideoRenderer({
+  tab,
+  isActive,
+  isPaused,
+  syncOffsetMs,
+  syncOffsetCapturedAt,
+  onFinish,
+  onReady,
+  onFail
+}: Props) {
+  void onFinish
   const rawUrl = (tab.url || '').trim()
   const fit = tab.scale === 'fill' ? 'fill' : 'fit'
   const bgColor = tab.backgroundColor || '#000000'
@@ -29,6 +41,24 @@ export default function VideoRenderer({ tab, isActive, isPaused, onFinish, onRea
   const [error, setError] = useState<string | null>(null)
   const [retryTick, setRetryTick] = useState(0)
   const videoRef = useRef<HTMLVideoElement | null>(null)
+  const appliedSyncKeyRef = useRef<string | null>(null)
+
+  const applyClockSyncSeek = (el: HTMLVideoElement) => {
+    if (!syncOffsetMs || syncOffsetMs < 500) return
+    if (!Number.isFinite(el.duration) || el.duration <= 0) return
+    const syncKey = `${syncOffsetCapturedAt ?? 0}:${syncOffsetMs}`
+    if (appliedSyncKeyRef.current === syncKey) return
+    const elapsedMs = syncOffsetCapturedAt ? Math.max(0, Date.now() - syncOffsetCapturedAt) : 0
+    const targetSec = ((syncOffsetMs + elapsedMs) / 1000) % el.duration
+    if (Math.abs(el.currentTime - targetSec) > 0.75) {
+      try {
+        el.currentTime = targetSec
+      } catch {
+        // ignore seek errors before buffered metadata
+      }
+    }
+    appliedSyncKeyRef.current = syncKey
+  }
 
   useEffect(() => {
     if (!error) return
@@ -81,6 +111,9 @@ export default function VideoRenderer({ tab, isActive, isPaused, onFinish, onRea
       if (el.ended) {
         el.currentTime = 0
       }
+      if (el.readyState >= 1) {
+        applyClockSyncSeek(el)
+      }
       el.play().catch((err) => {
         console.warn('[VideoRenderer] Autoplay retry muted:', err)
         el.muted = true
@@ -89,6 +122,7 @@ export default function VideoRenderer({ tab, isActive, isPaused, onFinish, onRea
     } else {
       el.pause()
       if (!isActive) {
+        appliedSyncKeyRef.current = null
         try {
           el.currentTime = 0
         } catch {
@@ -96,7 +130,7 @@ export default function VideoRenderer({ tab, isActive, isPaused, onFinish, onRea
         }
       }
     }
-  }, [isActive, isPaused, muted, playbackUrl])
+  }, [isActive, isPaused, muted, playbackUrl, syncOffsetMs, syncOffsetCapturedAt])
 
   return (
     <div
@@ -117,6 +151,12 @@ export default function VideoRenderer({ tab, isActive, isPaused, onFinish, onRea
           loop
           preload="auto"
           muted={muted}
+          onLoadedMetadata={() => {
+            const el = videoRef.current
+            if (el && isActive && !isPaused) {
+              applyClockSyncSeek(el)
+            }
+          }}
           onCanPlay={() => {
             setError(null)
             onReady()

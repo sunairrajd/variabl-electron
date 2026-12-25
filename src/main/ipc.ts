@@ -1,17 +1,30 @@
 import { app, ipcMain, screen } from 'electron'
-import type { MonitorInfo } from '../shared/ipc'
+import type { MediaCacheConfig, MediaCacheStats, MonitorInfo } from '../shared/ipc'
 import { stopPlayer, startSecondaryPlayers, stopSecondaryPlayers, markMonitorReady } from './player'
 
 import os from 'os'
 import path from 'path'
+import { createWriteStream } from 'fs'
 import fs from 'fs/promises'
 import crypto from 'crypto'
+import { Readable, Transform } from 'stream'
+import { pipeline } from 'stream/promises'
 
-const PDF_CACHE_MAX_BYTES = 300 * 1024 * 1024 // 300 MB bounded LRU disk cache (PDFs + MP4 videos)
-const PDF_SINGLE_MAX_BYTES = 60 * 1024 * 1024 // 60 MB per file safety cap
+const MB = 1024 * 1024
+const GB = 1024 * MB
+const FALLBACK_CACHE_MAX_BYTES = 512 * MB // fallback when statfs is unavailable
+const AUTO_CACHE_MIN_BYTES = 300 * MB // absolute floor even on tight disks
+const AUTO_CACHE_MAX_BYTES = 4 * GB // automatic ceiling unless user overrides
+const DEFAULT_SINGLE_MAX_BYTES = 1 * GB // up from 60 MB for long high-bitrate signage videos
+const PDF_SINGLE_HARD_MAX_BYTES = 250 * MB // PDFs are transferred over IPC as Uint8Array
+const DISK_FREE_RESERVE_BYTES = 2 * GB // always keep at least 2 GiB free on the OS volume
+const FREE_DISK_CACHE_FRACTION = 0.25 // use up to 25% of free space above the reserve
+
 const inFlightPdfDownloads = new Map<string, Promise<Buffer>>()
 const inFlightVideoDownloads = new Map<string, Promise<string>>()
 const BACKEND_BASE_URL = 'https://tabrevolver.variabl.co'
+
+let cachedMediaConfig: MediaCacheConfig | null = null
 
 const BBC_ALLOWED_FEEDS: Record<string, string> = {
   world: 'https://feeds.bbci.co.uk/news/world/rss.xml',
@@ -133,29 +146,165 @@ async function parseJsonOrText(response: Response): Promise<any> {
   }
 }
 
-async function getPdfCacheDir(): Promise<string> {
+async function getMediaCacheDir(): Promise<string> {
   const dir = path.join(app.getPath('userData'), 'media-cache')
   await fs.mkdir(dir, { recursive: true })
   return dir
 }
 
-async function evictPdfCacheLru(dir: string, protectedPath?: string): Promise<void> {
+function getMediaCacheConfigPath(): string {
+  return path.join(app.getPath('userData'), 'media-cache-config.json')
+}
+
+function parsePositiveMbEnv(name: string): number | null {
+  const raw = process.env[name]
+  if (!raw) return null
+  const mb = Number(raw)
+  if (!Number.isFinite(mb) || mb <= 0) return null
+  return Math.round(mb * MB)
+}
+
+async function loadMediaCacheConfig(): Promise<MediaCacheConfig> {
+  if (cachedMediaConfig) return cachedMediaConfig
+  const fallback: MediaCacheConfig = {
+    maxTotalBytes: parsePositiveMbEnv('VARIABL_MEDIA_CACHE_MAX_MB'),
+    maxSingleFileBytes: parsePositiveMbEnv('VARIABL_MEDIA_SINGLE_MAX_MB')
+  }
   try {
-    const names = await fs.readdir(dir)
-    const entries: Array<{ fullPath: string; size: number; mtimeMs: number }> = []
-    let totalBytes = 0
-    for (const name of names) {
-      if (name.endsWith('.tmp')) continue
-      const fullPath = path.join(dir, name)
-      const stat = await fs.stat(fullPath).catch(() => null)
-      if (!stat || !stat.isFile()) continue
-      totalBytes += stat.size
-      entries.push({ fullPath, size: stat.size, mtimeMs: stat.mtimeMs })
+    const raw = await fs.readFile(getMediaCacheConfigPath(), 'utf-8')
+    const parsed = JSON.parse(raw)
+    const maxTotalBytes =
+      typeof parsed?.maxTotalBytes === 'number' && parsed.maxTotalBytes > 0
+        ? Math.round(parsed.maxTotalBytes)
+        : fallback.maxTotalBytes
+    const maxSingleFileBytes =
+      typeof parsed?.maxSingleFileBytes === 'number' && parsed.maxSingleFileBytes > 0
+        ? Math.round(parsed.maxSingleFileBytes)
+        : fallback.maxSingleFileBytes
+    cachedMediaConfig = { maxTotalBytes, maxSingleFileBytes }
+  } catch {
+    cachedMediaConfig = fallback
+  }
+  return cachedMediaConfig
+}
+
+async function saveMediaCacheConfig(patch: Partial<MediaCacheConfig>): Promise<MediaCacheConfig> {
+  const current = await loadMediaCacheConfig()
+  const next: MediaCacheConfig = {
+    maxTotalBytes:
+      patch.maxTotalBytes === null
+        ? null
+        : typeof patch.maxTotalBytes === 'number' && Number.isFinite(patch.maxTotalBytes) && patch.maxTotalBytes > 0
+          ? Math.max(AUTO_CACHE_MIN_BYTES, Math.round(patch.maxTotalBytes))
+          : current.maxTotalBytes,
+    maxSingleFileBytes:
+      patch.maxSingleFileBytes === null
+        ? null
+        : typeof patch.maxSingleFileBytes === 'number' &&
+            Number.isFinite(patch.maxSingleFileBytes) &&
+            patch.maxSingleFileBytes > 0
+          ? Math.max(64 * MB, Math.round(patch.maxSingleFileBytes))
+          : current.maxSingleFileBytes
+  }
+  cachedMediaConfig = next
+  await fs.writeFile(getMediaCacheConfigPath(), JSON.stringify(next, null, 2), 'utf-8')
+  return next
+}
+
+async function getFreeDiskBytes(dir: string): Promise<number | null> {
+  try {
+    const info = await fs.statfs(dir)
+    const free = Number(info.bavail) * Number(info.bsize)
+    return Number.isFinite(free) && free >= 0 ? free : null
+  } catch {
+    return null
+  }
+}
+
+async function scanCacheEntries(
+  dir: string
+): Promise<{ entries: Array<{ fullPath: string; size: number; mtimeMs: number }>; usedBytes: number }> {
+  const names = await fs.readdir(dir)
+  const entries: Array<{ fullPath: string; size: number; mtimeMs: number }> = []
+  let usedBytes = 0
+  for (const name of names) {
+    if (name.endsWith('.tmp')) continue
+    const fullPath = path.join(dir, name)
+    const st = await fs.stat(fullPath).catch(() => null)
+    if (!st || !st.isFile()) continue
+    usedBytes += st.size
+    entries.push({ fullPath, size: st.size, mtimeMs: st.mtimeMs })
+  }
+  return { entries, usedBytes }
+}
+
+async function resolveEffectiveCacheLimits(
+  dir: string,
+  currentUsedBytes?: number
+): Promise<{
+  effectiveMaxTotalBytes: number
+  effectiveMaxSingleFileBytes: number
+  freeDiskBytes: number | null
+  config: MediaCacheConfig
+}> {
+  const config = await loadMediaCacheConfig()
+  const freeDiskBytes = await getFreeDiskBytes(dir)
+  const usedBytes = currentUsedBytes ?? (await scanCacheEntries(dir)).usedBytes
+
+  let effectiveMaxTotalBytes: number
+  if (config.maxTotalBytes !== null) {
+    effectiveMaxTotalBytes = config.maxTotalBytes
+    if (freeDiskBytes !== null) {
+      const hardDiskCeiling = Math.max(AUTO_CACHE_MIN_BYTES, freeDiskBytes + usedBytes - DISK_FREE_RESERVE_BYTES)
+      effectiveMaxTotalBytes = Math.min(effectiveMaxTotalBytes, hardDiskCeiling)
     }
-    if (totalBytes <= PDF_CACHE_MAX_BYTES) return
+  } else if (freeDiskBytes !== null) {
+    // Include existing cache size so our own cached files don't shrink their own budget
+    const budgetBase = Math.max(0, freeDiskBytes + usedBytes - DISK_FREE_RESERVE_BYTES)
+    const dynamicTarget = Math.floor(budgetBase * FREE_DISK_CACHE_FRACTION)
+    effectiveMaxTotalBytes = Math.min(AUTO_CACHE_MAX_BYTES, Math.max(AUTO_CACHE_MIN_BYTES, dynamicTarget))
+  } else {
+    effectiveMaxTotalBytes = FALLBACK_CACHE_MAX_BYTES
+  }
+
+  const desiredSingleMax = config.maxSingleFileBytes ?? DEFAULT_SINGLE_MAX_BYTES
+  const effectiveMaxSingleFileBytes = Math.min(
+    desiredSingleMax,
+    Math.max(64 * MB, Math.floor(effectiveMaxTotalBytes * 0.75))
+  )
+
+  return {
+    effectiveMaxTotalBytes,
+    effectiveMaxSingleFileBytes,
+    freeDiskBytes,
+    config
+  }
+}
+
+async function getMediaCacheStats(): Promise<MediaCacheStats> {
+  const cacheDir = await getMediaCacheDir()
+  const { entries, usedBytes } = await scanCacheEntries(cacheDir)
+  const limits = await resolveEffectiveCacheLimits(cacheDir, usedBytes)
+  return {
+    cacheDir,
+    usedBytes,
+    fileCount: entries.length,
+    effectiveMaxTotalBytes: limits.effectiveMaxTotalBytes,
+    effectiveMaxSingleFileBytes: limits.effectiveMaxSingleFileBytes,
+    freeDiskBytes: limits.freeDiskBytes,
+    config: limits.config
+  }
+}
+
+async function evictMediaCacheLru(dir: string, protectedPath?: string): Promise<void> {
+  try {
+    const { entries, usedBytes } = await scanCacheEntries(dir)
+    const { effectiveMaxTotalBytes } = await resolveEffectiveCacheLimits(dir, usedBytes)
+    let totalBytes = usedBytes
+    if (totalBytes <= effectiveMaxTotalBytes) return
     entries.sort((a, b) => a.mtimeMs - b.mtimeMs)
     for (const entry of entries) {
-      if (totalBytes <= PDF_CACHE_MAX_BYTES) break
+      if (totalBytes <= effectiveMaxTotalBytes) break
       if (protectedPath && entry.fullPath === protectedPath) continue
       await fs.unlink(entry.fullPath).catch(() => {})
       totalBytes -= entry.size
@@ -163,6 +312,13 @@ async function evictPdfCacheLru(dir: string, protectedPath?: string): Promise<vo
   } catch {
     // Non-fatal LRU eviction failure
   }
+}
+
+function resolveVideoExtension(parsedUrl: URL): 'mp4' | 'webm' | 'mov' {
+  const lowerPath = parsedUrl.pathname.toLowerCase()
+  if (lowerPath.endsWith('.webm')) return 'webm'
+  if (lowerPath.endsWith('.mov')) return 'mov'
+  return 'mp4'
 }
 
 async function fetchAndCachePdf(rawUrl: string): Promise<{ data: Uint8Array; cached: boolean }> {
@@ -177,7 +333,7 @@ async function fetchAndCachePdf(rawUrl: string): Promise<{ data: Uint8Array; cac
     throw new Error('Unsupported PDF URL protocol')
   }
 
-  const cacheDir = await getPdfCacheDir()
+  const cacheDir = await getMediaCacheDir()
   const hash = crypto.createHash('sha256').update(trimmed).digest('hex')
   const cachePath = path.join(cacheDir, `${hash}.pdf`)
 
@@ -198,24 +354,26 @@ async function fetchAndCachePdf(rawUrl: string): Promise<{ data: Uint8Array; cac
   let downloadPromise = inFlightPdfDownloads.get(trimmed)
   if (!downloadPromise) {
     downloadPromise = (async () => {
+      const { effectiveMaxSingleFileBytes } = await resolveEffectiveCacheLimits(cacheDir)
+      const pdfMaxBytes = Math.min(effectiveMaxSingleFileBytes, PDF_SINGLE_HARD_MAX_BYTES)
       const response = await fetch(trimmed)
       if (!response.ok) {
         throw new Error(`Failed to fetch PDF (${response.status})`)
       }
       const lenHeader = response.headers.get('content-length')
-      if (lenHeader && Number(lenHeader) > PDF_SINGLE_MAX_BYTES) {
-        throw new Error('PDF exceeds maximum cache size')
+      if (lenHeader && Number(lenHeader) > pdfMaxBytes) {
+        throw new Error(`PDF exceeds maximum cache size (${Math.round(pdfMaxBytes / MB)} MB)`)
       }
       const arrayBuf = await response.arrayBuffer()
-      if (arrayBuf.byteLength === 0 || arrayBuf.byteLength > PDF_SINGLE_MAX_BYTES) {
-        throw new Error('PDF file is empty or exceeds maximum cache size')
+      if (arrayBuf.byteLength === 0 || arrayBuf.byteLength > pdfMaxBytes) {
+        throw new Error(`PDF file is empty or exceeds maximum cache size (${Math.round(pdfMaxBytes / MB)} MB)`)
       }
       const buf = Buffer.from(arrayBuf)
       const tmpPath = `${cachePath}.${Date.now()}.tmp`
       try {
         await fs.writeFile(tmpPath, buf)
         await fs.rename(tmpPath, cachePath)
-        await evictPdfCacheLru(cacheDir, cachePath)
+        await evictMediaCacheLru(cacheDir, cachePath)
       } catch (err) {
         await fs.unlink(tmpPath).catch(() => {})
         console.warn('[PdfCache] Failed writing disk cache:', err)
@@ -243,9 +401,10 @@ async function cacheMediaVideo(rawUrl: string): Promise<{ url: string; cached: b
     throw new Error('Unsupported video URL protocol')
   }
 
-  const cacheDir = await getPdfCacheDir()
+  const cacheDir = await getMediaCacheDir()
   const hash = crypto.createHash('sha256').update(trimmed).digest('hex')
-  const fileName = `${hash}.mp4`
+  const ext = resolveVideoExtension(parsed)
+  const fileName = `${hash}.${ext}`
   const cachePath = path.join(cacheDir, fileName)
   const localMediaUrl = `variabl-media://local/${fileName}`
 
@@ -261,27 +420,54 @@ async function cacheMediaVideo(rawUrl: string): Promise<{ url: string; cached: b
     // Cache miss -> download once
   }
 
-  // 2. Single-flight deduplication across windows / tabs
+  // 2. Single-flight deduplication across windows / tabs — streamed directly to disk (zero RAM spike)
   let downloadPromise = inFlightVideoDownloads.get(trimmed)
   if (!downloadPromise) {
     downloadPromise = (async () => {
-      const response = await fetch(trimmed)
+      const { effectiveMaxSingleFileBytes } = await resolveEffectiveCacheLimits(cacheDir)
+      const controller = new AbortController()
+      const response = await fetch(trimmed, { signal: controller.signal })
       if (!response.ok) {
-        throw new Error(`Failed to fetch MP4 video (${response.status})`)
+        throw new Error(`Failed to fetch video (${response.status})`)
       }
       const lenHeader = response.headers.get('content-length')
-      if (lenHeader && Number(lenHeader) > PDF_SINGLE_MAX_BYTES) {
-        throw new Error('Video exceeds maximum local cache size (60 MB)')
+      if (lenHeader && Number(lenHeader) > effectiveMaxSingleFileBytes) {
+        controller.abort()
+        throw new Error(
+          `Video exceeds maximum local cache size (${Math.round(effectiveMaxSingleFileBytes / MB)} MB)`
+        )
       }
-      const arrayBuf = await response.arrayBuffer()
-      if (arrayBuf.byteLength === 0 || arrayBuf.byteLength > PDF_SINGLE_MAX_BYTES) {
-        throw new Error('Video is empty or exceeds maximum local cache size')
+      if (!response.body) {
+        throw new Error('Video response has no readable body')
       }
+
       const tmpPath = `${cachePath}.${Date.now()}.tmp`
+      let writtenBytes = 0
+      const limiter = new Transform({
+        transform(chunk, _encoding, callback) {
+          writtenBytes += chunk.length
+          if (writtenBytes > effectiveMaxSingleFileBytes) {
+            controller.abort()
+            callback(
+              new Error(
+                `Video exceeds maximum local cache size (${Math.round(effectiveMaxSingleFileBytes / MB)} MB)`
+              )
+            )
+            return
+          }
+          callback(null, chunk)
+        }
+      })
+
       try {
-        await fs.writeFile(tmpPath, Buffer.from(arrayBuf))
+        const nodeReadable = Readable.fromWeb(response.body as any)
+        const fileStream = createWriteStream(tmpPath)
+        await pipeline(nodeReadable, limiter, fileStream)
+        if (writtenBytes === 0) {
+          throw new Error('Downloaded video file is empty')
+        }
         await fs.rename(tmpPath, cachePath)
-        await evictPdfCacheLru(cacheDir, cachePath)
+        await evictMediaCacheLru(cacheDir, cachePath)
       } catch (err) {
         await fs.unlink(tmpPath).catch(() => {})
         throw err
@@ -494,6 +680,17 @@ export function registerIpcHandlers(
 
   ipcMain.handle('cache-media-video', async (_, url: string) => {
     return cacheMediaVideo(url)
+  })
+
+  ipcMain.handle('get-media-cache-stats', async () => {
+    return getMediaCacheStats()
+  })
+
+  ipcMain.handle('set-media-cache-config', async (_, patch: Partial<MediaCacheConfig>) => {
+    await saveMediaCacheConfig(patch || {})
+    const cacheDir = await getMediaCacheDir()
+    await evictMediaCacheLru(cacheDir)
+    return getMediaCacheStats()
   })
 
   ipcMain.handle('get-powerbi-host-url', () => {

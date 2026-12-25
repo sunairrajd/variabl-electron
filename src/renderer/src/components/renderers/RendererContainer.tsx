@@ -17,6 +17,8 @@ interface RendererProps {
   tab: PlaylistTab | null
   isActive: boolean
   isPaused?: boolean
+  syncOffsetMs?: number
+  syncOffsetCapturedAt?: number
   onFinish?: () => void
   onReady: () => void
   onFail: () => void
@@ -27,6 +29,8 @@ export default function RendererContainer({
   tab,
   isActive,
   isPaused,
+  syncOffsetMs,
+  syncOffsetCapturedAt,
   onFinish,
   onReady,
   onFail
@@ -131,6 +135,8 @@ export default function RendererContainer({
         tab={tab}
         isActive={isActive}
         isPaused={isPaused}
+        syncOffsetMs={syncOffsetMs}
+        syncOffsetCapturedAt={syncOffsetCapturedAt}
         onFinish={onFinish}
         onReady={onReady}
         onFail={onFail}

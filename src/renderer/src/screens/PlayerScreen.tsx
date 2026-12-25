@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useAppStore, PlaylistTab, Playlist } from '@/stores/useAppStore'
 import { Loader2, Smartphone } from 'lucide-react'
 import PlayerOverlayScreen from './PlayerOverlayScreen'
@@ -9,6 +9,7 @@ import { db, doc, updateDoc, onSnapshot } from '@/lib/firebase'
 import { useAuthStore } from '@/stores/useAuthStore'
 import { GradientWaveText } from '@/components/ui/gradient-wave-text'
 import { recordPlaylistRotation, flushPendingRotations } from '@/services/ActivityService'
+import { buildSyncTimeline, getAlignedSlot, getTabDurationMs, isClockSyncEnabled } from '@/lib/clockSync'
 
 const isWebsiteTab = (tab: PlaylistTab | null) => {
   if (!tab) return true
@@ -125,10 +126,17 @@ const applyWebviewSettings = (wv: any, tab: PlaylistTab) => {
 export default function PlayerScreen() {
   const navigate = useAppStore((s) => s.navigate)
   const selectedPlaylist = useAppStore((s) => s.selectedPlaylist)
+  const clockSyncEnabled = useAppStore((s) => s.clockSyncEnabled)
+  const setClockSyncEnabled = useAppStore((s) => s.setClockSyncEnabled)
   const displayId = useAuthStore((s) => s.displayId)
   const userId = useAuthStore((s) => s.firebaseUser?.uid)
   const selectedMonitorId = useAppStore((s) => s.selectedMonitorId)
   const [isScreenLandscape, setIsScreenLandscape] = useState(window.innerWidth > window.innerHeight)
+
+  const syncTimeline = useMemo(() => buildSyncTimeline(selectedPlaylist), [selectedPlaylist])
+  const clockSyncActive = Boolean(syncTimeline && isClockSyncEnabled(selectedPlaylist, clockSyncEnabled))
+  const manualStepRef = useRef(false)
+  const [slideSyncMeta, setSlideSyncMeta] = useState<{ index: number; offsetMs: number; capturedAt: number } | null>(null)
 
   useEffect(() => {
     const handleResize = () => {
@@ -463,7 +471,18 @@ export default function PlayerScreen() {
       return undefined
     }
 
-    const initialLoaded = new Set<number>([0, selectedPlaylist.tabs.length > 1 ? 1 : 0])
+    const initialLoaded = new Set<number>()
+    if (clockSyncActive && syncTimeline) {
+      const aligned = getAlignedSlot(syncTimeline, Date.now())
+      initialLoaded.add(aligned.index)
+      initialLoaded.add(aligned.nextIndex)
+      setCurrentIndex(aligned.index)
+      setSlideSyncMeta({ index: aligned.index, offsetMs: aligned.offsetMs, capturedAt: Date.now() })
+    } else {
+      initialLoaded.add(0)
+      if (selectedPlaylist.tabs.length > 1) initialLoaded.add(1)
+      setSlideSyncMeta(null)
+    }
     // Proactively warm Power BI slides during countdown & early slides so reports are ready on Rotation #1
     selectedPlaylist.tabs.forEach((t, idx) => {
       if ((t.type || '').toLowerCase() === 'powerbi' || Boolean(t.powerbi)) {
@@ -496,6 +515,17 @@ export default function PlayerScreen() {
       setCountdown((prev) => {
         if (prev <= 1) {
           clearInterval(timer)
+          if (clockSyncActive && syncTimeline) {
+            const alignedAtStart = getAlignedSlot(syncTimeline, Date.now())
+            setCurrentIndex(alignedAtStart.index)
+            setLoadedIndices((prevLoaded) => {
+              const next = new Set(prevLoaded)
+              next.add(alignedAtStart.index)
+              next.add(alignedAtStart.nextIndex)
+              return next
+            })
+            setSlideSyncMeta({ index: alignedAtStart.index, offsetMs: alignedAtStart.offsetMs, capturedAt: Date.now() })
+          }
           setFirstTabLoaded(true)
           return 0
         }
@@ -657,7 +687,7 @@ export default function PlayerScreen() {
   const rotationTimeoutRef = useRef<NodeJS.Timeout | null>(null)
   const currentRotationIdRef = useRef<number>(0)
 
-  const triggerRotation = (nextIndex: number, force = false) => {
+  const triggerRotation = (nextIndex: number, force = false, syncOffsetMs = 0) => {
     const rotationId = Date.now()
     currentRotationIdRef.current = rotationId
 
@@ -667,12 +697,19 @@ export default function PlayerScreen() {
     if (!actualPlaylist?.tabs) return
     if (isRotating && !force) return // Prevent overlapping rotations unless forced (manual skip)
 
+    if (!force) {
+      manualStepRef.current = false
+    }
+
     if (pendingUpdate && nextIndex === 0) {
       setSelectedPlaylist(pendingUpdate)
       pendingPlaylistUpdateRef.current = null
       console.log('[PlayerScreen] Applied staged playlist update on new loop')
     }
 
+    setSlideSyncMeta(
+      syncOffsetMs > 0 ? { index: nextIndex, offsetMs: syncOffsetMs, capturedAt: Date.now() } : null
+    )
     setIsRotating(true)
 
     const nextTab = actualPlaylist.tabs[nextIndex]
@@ -757,34 +794,42 @@ export default function PlayerScreen() {
     const currentTab = selectedPlaylist.tabs[currentIndex]
     if (!currentTab) return
 
-    if (currentTab.infiniteDuration || currentTab.interval === -1) {
+    const rawDurationMs = getTabDurationMs(selectedPlaylist, currentTab)
+    if (rawDurationMs === null) {
       // Continuous live stream (∞ / interval === -1): play indefinitely without auto-rotating
       if (timerRef.current) clearTimeout(timerRef.current)
       if (preloadTimerRef.current) clearTimeout(preloadTimerRef.current)
       return
     }
 
-    const isFixed = selectedPlaylist.rotationType === 'fixed'
-
-    const isYouTube = currentTab.type === 'youtube' || currentTab.faviconURL?.includes('youtube.com')
-
-    const intervalMs = isYouTube
-      ? (currentTab.interval || 30) * 1000
-      : (isFixed
-        ? (selectedPlaylist.defaultInterval || 30) * 1000
-        : (currentTab.interval || selectedPlaylist.defaultInterval || 30) * 1000)
-
-    // Ensure we wait at least 1500ms before preloading the next tab.
-    // The previous view takes 1000ms to fade out. If we preload immediately (e.g., interval is small),
-    // we would change the src of the fading-out webview, causing a visible flash of the next tab.
-    const preloadMs = Math.max(1500, intervalMs - 5000)
-
     if (timerRef.current) clearTimeout(timerRef.current)
     if (preloadTimerRef.current) clearTimeout(preloadTimerRef.current)
 
+    let delayMs = rawDurationMs
+    let targetNextIndex = (currentIndex + 1) % selectedPlaylist.tabs.length
+
+    // NTP clock-based multi-screen alignment: align slide index & boundary to Date.now() % totalPlaylistDurationMs
+    if (clockSyncActive && syncTimeline && selectedPlaylist.tabs.length > 1) {
+      const aligned = getAlignedSlot(syncTimeline, Date.now())
+      if (!manualStepRef.current && aligned.index !== currentIndex) {
+        triggerRotation(aligned.index, false, aligned.offsetMs)
+        return
+      }
+      if (!manualStepRef.current) {
+        delayMs = Math.max(250, aligned.remainingMs)
+        targetNextIndex = aligned.nextIndex
+      }
+    }
+
+    // Ensure we wait at least 1500ms before preloading the next tab when there's room.
+    // The previous view takes 1000ms to fade out. If we preload immediately, we would
+    // swap a fading-out webview and risk a visible flash.
+    const preloadMs = delayMs > 2000 ? Math.max(1500, delayMs - 5000) : Math.max(200, Math.floor(delayMs / 2))
+
     preloadTimerRef.current = setTimeout(() => {
-      const nextIndex = (currentIndex + 1) % selectedPlaylist.tabs.length
+      const nextIndex = targetNextIndex
       const nextTab = selectedPlaylist.tabs[nextIndex]
+      if (!nextTab) return
 
       setIncomingIndex(nextIndex)
 
@@ -816,19 +861,25 @@ export default function PlayerScreen() {
     }, preloadMs)
 
     timerRef.current = setTimeout(() => {
-      const nextIndex = (currentIndex + 1) % selectedPlaylist.tabs.length
       playedTabsInLoopRef.current.add(currentIndex)
-      triggerRotation(nextIndex)
-    }, intervalMs)
+      if (clockSyncActive && syncTimeline && selectedPlaylist.tabs.length > 1) {
+        // Re-sample wall clock at the boundary (+50ms lookahead absorbs sub-frame timer wakeup)
+        const alignedAtBoundary = getAlignedSlot(syncTimeline, Date.now() + 50)
+        triggerRotation(alignedAtBoundary.index, false, alignedAtBoundary.offsetMs)
+      } else {
+        triggerRotation(targetNextIndex)
+      }
+    }, delayMs)
 
     return () => {
       if (timerRef.current) clearTimeout(timerRef.current)
       if (preloadTimerRef.current) clearTimeout(preloadTimerRef.current)
     }
-  }, [currentIndex, isPaused, selectedPlaylist, isRotating, firstTabLoaded, isCursorVisible])
+  }, [currentIndex, isPaused, selectedPlaylist, isRotating, firstTabLoaded, isCursorVisible, clockSyncActive, syncTimeline])
 
   const handleNext = () => {
     if (!selectedPlaylist?.tabs) return
+    manualStepRef.current = true
     const nextIndex = (currentIndex + 1) % selectedPlaylist.tabs.length
     playedTabsInLoopRef.current.delete(currentIndex)
     triggerRotation(nextIndex, true)
@@ -836,6 +887,7 @@ export default function PlayerScreen() {
 
   const handlePrev = () => {
     if (!selectedPlaylist?.tabs) return
+    manualStepRef.current = true
     const prevIndex = (currentIndex - 1 + selectedPlaylist.tabs.length) % selectedPlaylist.tabs.length
     playedTabsInLoopRef.current.delete(currentIndex)
     triggerRotation(prevIndex, true)
@@ -979,6 +1031,8 @@ export default function PlayerScreen() {
                     tab={tab}
                     isActive={currentIndex === index}
                     isPaused={isPaused || !firstTabLoaded}
+                    syncOffsetMs={slideSyncMeta && slideSyncMeta.index === index ? slideSyncMeta.offsetMs : undefined}
+                    syncOffsetCapturedAt={slideSyncMeta && slideSyncMeta.index === index ? slideSyncMeta.capturedAt : undefined}
                     onFinish={handleNext}
                     onReady={() => {
                       if (currentIndex !== index) {
@@ -1046,6 +1100,12 @@ export default function PlayerScreen() {
             canScroll={canScroll}
             canZoom={canZoom}
             durationSeconds={totalDurationSeconds}
+            clockSyncActive={clockSyncActive}
+            clockSyncSupported={Boolean(syncTimeline && (selectedPlaylist?.tabs?.length ?? 0) > 1)}
+            onToggleClockSync={() => {
+              manualStepRef.current = false
+              setClockSyncEnabled(!clockSyncActive)
+            }}
           />
         )}
       </div>

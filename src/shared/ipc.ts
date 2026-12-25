@@ -16,6 +16,23 @@ export interface SystemMemory {
   free: number
 }
 
+export interface MediaCacheConfig {
+  /** Explicit total cache ceiling in bytes, or null for automatic disk-space sizing. */
+  maxTotalBytes: number | null
+  /** Explicit single-file ceiling in bytes, or null for automatic default (1 GiB). */
+  maxSingleFileBytes: number | null
+}
+
+export interface MediaCacheStats {
+  cacheDir: string
+  usedBytes: number
+  fileCount: number
+  effectiveMaxTotalBytes: number
+  effectiveMaxSingleFileBytes: number
+  freeDiskBytes: number | null
+  config: MediaCacheConfig
+}
+
 /** Request args and response type for every renderer→main `invoke` channel. */
 export interface IpcInvokeContract {
   'get-monitors': { args: []; result: MonitorInfo[] }
@@ -64,6 +81,8 @@ export interface IpcInvokeContract {
   'minimize-window': { args: []; result: void }
   'fetch-cached-pdf': { args: [url: string]; result: { data: Uint8Array; cached: boolean } }
   'cache-media-video': { args: [url: string]; result: { url: string; cached: boolean } }
+  'get-media-cache-stats': { args: []; result: MediaCacheStats }
+  'set-media-cache-config': { args: [config: Partial<MediaCacheConfig>]; result: MediaCacheStats }
   'get-powerbi-host-url': { args: []; result: string }
   'fetch-powerbi-embed': {
     args: [
@@ -173,6 +192,8 @@ export const INVOKE_CHANNELS = [
   'minimize-window',
   'fetch-cached-pdf',
   'cache-media-video',
+  'get-media-cache-stats',
+  'set-media-cache-config',
   'get-powerbi-host-url',
   'fetch-powerbi-embed',
   'fetch-google-sheet',

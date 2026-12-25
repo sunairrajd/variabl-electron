@@ -321,7 +321,7 @@ app.whenReady().then(async () => {
     try {
       const parsed = new URL(request.url)
       const fileName = parsed.pathname.replace(/^\/+/, '')
-      if (!/^[a-f0-9]{64}\.(mp4|pdf)$/.test(fileName)) {
+      if (!/^[a-f0-9]{64}\.(mp4|webm|mov|pdf)$/.test(fileName)) {
         return new Response('Forbidden', { status: 403 })
       }
       const cacheDir = join(app.getPath('userData'), 'media-cache')
@@ -332,7 +332,13 @@ app.whenReady().then(async () => {
       }
 
       const fileSize = fileStat.size
-      const contentType = fileName.endsWith('.mp4') ? 'video/mp4' : 'application/pdf'
+      const contentType = fileName.endsWith('.mp4')
+        ? 'video/mp4'
+        : fileName.endsWith('.webm')
+          ? 'video/webm'
+          : fileName.endsWith('.mov')
+            ? 'video/quicktime'
+            : 'application/pdf'
       const rangeHeader = request.headers.get('range')
 
       if (rangeHeader) {

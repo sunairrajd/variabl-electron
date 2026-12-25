@@ -116,6 +116,8 @@ export interface Playlist {
   rotationType?: string
   emoji?: string
   orientation?: string
+  syncPlayback?: boolean
+  clockSync?: boolean
   transition?: {
     type: 'fade' | 'slide'
     duration: number
@@ -128,16 +130,27 @@ interface AppState {
   selectedPlaylist: Playlist | null
   monitorAssignments: Record<number, Playlist | null>
   skipCountdown: boolean
+  clockSyncEnabled: boolean
   navigate: (view: AppView) => void
   setSelectedMonitorId: (id: number | null) => void
   setSelectedPlaylist: (playlist: Playlist | null) => void
   setMonitorAssignments: (assignments: Record<number, Playlist | null>) => void
   setSkipCountdown: (skip: boolean) => void
+  setClockSyncEnabled: (enabled: boolean) => void
   isUpdateReady: boolean
   setUpdateReady: (ready: boolean) => void
   updateCountdown: number
   setUpdateCountdown: (count: number) => void
   decrementUpdateCountdown: () => void
+}
+
+const getInitialClockSync = (): boolean => {
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem('variabl_clock_sync_enabled') : null
+    return raw === null ? true : raw !== 'false'
+  } catch {
+    return true
+  }
 }
 
 export const useAppStore = create<AppState>((set) => ({
@@ -146,11 +159,20 @@ export const useAppStore = create<AppState>((set) => ({
   selectedPlaylist: null,
   monitorAssignments: {},
   skipCountdown: false,
+  clockSyncEnabled: getInitialClockSync(),
   navigate: (currentView) => set({ currentView }),
   setSelectedMonitorId: (selectedMonitorId) => set({ selectedMonitorId }),
   setSelectedPlaylist: (selectedPlaylist) => set({ selectedPlaylist }),
   setMonitorAssignments: (monitorAssignments) => set({ monitorAssignments }),
   setSkipCountdown: (skipCountdown) => set({ skipCountdown }),
+  setClockSyncEnabled: (clockSyncEnabled) => {
+    try {
+      localStorage.setItem('variabl_clock_sync_enabled', clockSyncEnabled ? 'true' : 'false')
+    } catch {
+      // ignore storage errors
+    }
+    set({ clockSyncEnabled })
+  },
   isUpdateReady: false,
   setUpdateReady: (isUpdateReady) => set({ isUpdateReady }),
   updateCountdown: 120,
